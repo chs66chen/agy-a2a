@@ -28,7 +28,7 @@ import {
   atomicWriteFileSync,
   withFileLockSync,
 } from "./security.mjs";
-import { normalizeLocale } from "./i18n.mjs";
+import { normalizeLocale, resolveLocale, tServer } from "./i18n.mjs";
 
 export const CONFIG_SCHEMA_VERSION = 2;
 export const INBOX_SCHEMA_VERSION = 2;
@@ -375,24 +375,12 @@ export function migrateFiles({ configPath, inboxPath, dryRun = false, backup = t
 
 // ---------- CLI ----------
 
-function printUsage() {
-  process.stdout.write(`AGY A2A 設定升級程式
-
-用法：
-  node server/migrate.mjs [選項]
-
-選項：
-  --config <path>   指定 peers.json 路徑（預設：外掛根目錄 peers.json 或 OPENCLAW_A2A_CONFIG）
-  --inbox <path>    指定 inbox.json 路徑（預設：外掛根目錄 inbox.json 或 OPENCLAW_A2A_INBOX）
-  --dry-run         僅預覽遷移結果，不寫入任何檔案
-  --no-backup       不建立備份檔（不建議）
-  --json            以 JSON 格式輸出報告
-  --help            顯示說明
-`);
+function printUsage(locale) {
+  process.stdout.write(tServer(locale, "migrateUsage"));
 }
 
-function parseCliArgs(argv) {
-  const opts = { dryRun: false, backup: true, json: false, help: false, config: null, inbox: null };
+function parseCliArgs(argv, defaultLocale) {
+  const opts = { dryRun: false, backup: true, json: false, help: false, config: null, inbox: null, lang: "auto" };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--dry-run") opts.dryRun = true;
@@ -401,46 +389,57 @@ function parseCliArgs(argv) {
     else if (arg === "--help" || arg === "-h") opts.help = true;
     else if (arg === "--config") opts.config = argv[++i];
     else if (arg === "--inbox") opts.inbox = argv[++i];
-    else throw new Error(`未知的參數：${arg}`);
+    else if (arg === "--lang") {
+      const next = argv[++i];
+      const norm = normalizeLocale(next);
+      if (!norm) throw new Error(tServer(defaultLocale, "migrateInvalidLang", { lang: next }));
+      opts.lang = norm;
+    } else throw new Error(tServer(defaultLocale, "migrateUnknownArg", { arg }));
   }
   return opts;
 }
 
-function formatPartReport(label, part) {
+function formatPartReport(label, part, locale) {
   const lines = [];
   if (!part) return lines;
   if (!part.exists) {
-    lines.push(`[${label}] 找不到檔案（略過）：${part.path}`);
+    lines.push(tServer(locale, "migrateMissing", { label, filePath: part.path }));
     return lines;
   }
   if (!part.changed) {
-    lines.push(`[${label}] 已是最新 schema v${part.toVersion}，無需遷移：${part.path}`);
+    lines.push(tServer(locale, "migrateUpToDate", { label, version: part.toVersion, filePath: part.path }));
     return lines;
   }
-  const action = part.written ? "已遷移" : "將遷移（預覽）";
-  lines.push(`[${label}] ${action} v${part.fromVersion} → v${part.toVersion}：${part.path}`);
-  if (part.backupPath) lines.push(`  備份檔：${part.backupPath}`);
+  lines.push(
+    tServer(locale, "migrateHeader", {
+      label,
+      written: part.written,
+      fromVersion: part.fromVersion,
+      toVersion: part.toVersion,
+      filePath: part.path,
+    })
+  );
+  if (part.backupPath) lines.push(tServer(locale, "migrateBackup", { backupPath: part.backupPath }));
   for (const pr of part.peerReports || []) {
-    lines.push(
-      `  - Peer ${pr.name}：${pr.mode === "legacy-shared" ? "舊版共用 Token" : "獨立 Token"}` +
-        `${pr.tokenEnv ? `，環境變數 ${pr.tokenEnv}` : ""}，設定檔內${pr.hasFileToken ? "有" : "無"} Token`
-    );
+    lines.push(tServer(locale, "migratePeerLine", pr));
   }
   for (const note of part.notes || []) lines.push(`  * ${note}`);
   return lines;
 }
 
 async function runCli() {
+  const defaultLocale = resolveLocale("auto");
   let opts;
   try {
-    opts = parseCliArgs(process.argv.slice(2));
+    opts = parseCliArgs(process.argv.slice(2), defaultLocale);
   } catch (err) {
     process.stderr.write(`${err.message}\n`);
-    printUsage();
+    printUsage(defaultLocale);
     process.exit(2);
   }
+  const locale = resolveLocale(opts.lang);
   if (opts.help) {
-    printUsage();
+    printUsage(locale);
     return;
   }
 
@@ -453,16 +452,16 @@ async function runCli() {
     if (opts.json) {
       process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
     } else {
-      const lines = [opts.dryRun ? "AGY A2A 遷移預覽（未寫入任何檔案）" : "AGY A2A 遷移結果"];
-      lines.push(...formatPartReport("設定檔", report.config));
-      lines.push(...formatPartReport("收件匣", report.inbox));
+      const lines = [tServer(locale, opts.dryRun ? "migratePreviewTitle" : "migrateResultTitle")];
+      lines.push(...formatPartReport(tServer(locale, "migrateLabelConfig"), report.config, locale));
+      lines.push(...formatPartReport(tServer(locale, "migrateLabelInbox"), report.inbox, locale));
       if (!opts.dryRun && (report.config?.written || report.inbox?.written)) {
-        lines.push("完成。請重新啟動 Antigravity 以載入新設定。");
+        lines.push(tServer(locale, "migrateDone"));
       }
       process.stdout.write(`${lines.join("\n")}\n`);
     }
   } catch (err) {
-    process.stderr.write(`遷移失敗：${err.message}\n`);
+    process.stderr.write(`${tServer(locale, "migrateFailed", { msg: err.message })}\n`);
     process.exit(1);
   }
 }

@@ -1,5 +1,5 @@
 /**
- * Antigravity A2A 輔助側邊欄即時看板（MCP App 前端 v1.7.0）
+ * Antigravity A2A 輔助側邊欄即時看板（MCP App 前端 v1.7.1）
  *
  * 使用官方 @modelcontextprotocol/ext-apps SDK 與 Antigravity 宿主通訊：
  * - 先註冊 ontoolinput / ontoolresult / onhostcontextchanged，再呼叫 connect()
@@ -14,7 +14,7 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
 
-const app = new App({ name: "Antigravity A2A 看板", version: "1.7.0" }, {});
+const app = new App({ name: "Antigravity A2A 看板", version: "1.7.1" }, {});
 const LANG_STORAGE_KEY = "agy_a2a_dashboard_locale";
 
 const I18N = {
@@ -216,62 +216,11 @@ function t(key, ...args) {
 
 function formatWarning(w) {
   if (!w) return "";
-  const p = w.params || {};
-  const isEn = state.lang === "en";
-  switch (w.code) {
-    case "BIND_ALL_INTERFACES": {
-      const host = p.host || "0.0.0.0";
-      return isEn
-        ? `Listening on ${host} (all network interfaces). Consider binding to a single VPN / LAN interface IP.`
-        : `目前監聽 ${host}（所有網路介面），建議改綁單一 VPN / 內網介面 IP`;
-    }
-    case "PUBLIC_INTERFACE_EXPOSED": {
-      const ifaces = Array.isArray(p.interfaces) ? p.interfaces.join(", ") : String(p.interfaces || "");
-      return isEn
-        ? `Detected public IP interface (${ifaces}) while listening on all interfaces${p.hasAllowlist ? "; the allowlist still blocks non-LAN requests, but the port remains scannable." : "; the service may be exposed to the public internet."}`
-        : `偵測到公網 IP 介面（${ifaces}）且目前監聽所有介面${p.hasAllowlist ? "；來源白名單仍會擋下非內網請求，但 Port 依然可被掃描" : "，服務可能暴露於公網"}`;
-    }
-    case "BIND_PUBLIC_ADDRESS":
-      return isEn
-        ? `Directly binding to public address ${p.address || ""}, which strictly violates the LAN / VPN-only policy.`
-        : `目前直接監聽公網位址 ${p.address || ""}，嚴重違反僅限內網 / VPN 使用原則`;
-    case "NO_SOURCE_ALLOWLIST":
-      return isEn
-        ? "No source IP allowlist configured (inbound.allowedCidrs). Non-local connections will be denied (Fail-Closed)."
-        : "未設定來源 IP 白名單（inbound.allowedCidrs），非本機連線將被 Fail-Closed 拒絕";
-    case "ALLOWLIST_INCLUDES_PUBLIC": {
-      const cidrs = Array.isArray(p.cidrs) ? p.cidrs.join(", ") : String(p.cidrs || "");
-      return isEn
-        ? `Source IP allowlist contains non-private or overly broad CIDRs: ${cidrs}`
-        : `來源白名單包含非內網或範圍過大的網段：${cidrs}`;
-    }
-    case "DUPLICATE_INBOUND_TOKEN": {
-      const peers = Array.isArray(p.peers) ? p.peers.join(isEn ? ", " : "、") : String(p.peers || "");
-      return isEn
-        ? `Peers ${peers} share the same Inbound Token, making caller identity ambiguous. Please rotate distinct tokens for each peer.`
-        : `Peer ${peers} 使用相同的 Inbound Token，無法區分來源身分，請為各 Peer 輪替獨立 Token`;
-    }
-    case "SAME_TOKEN_BOTH_DIRECTIONS": {
-      const peers = Array.isArray(p.peers) ? p.peers.join(isEn ? ", " : "、") : String(p.peers || "");
-      return isEn
-        ? `Peers ${peers} use the same token for both inbound and outbound traffic. If either side leaks, both directions are compromised.`
-        : `Peer ${peers} 收發使用同一組 Token，任一端外洩即雙向失守，建議分開設定`;
-    }
-    case "MISSING_INBOUND_TOKEN": {
-      const peers = Array.isArray(p.peers) ? p.peers.join(isEn ? ", " : "、") : String(p.peers || "");
-      return isEn
-        ? `Peers ${peers} do not have an Inbound Token configured, so they cannot call this host.`
-        : `Peer ${peers} 尚未設定 Inbound Token，對方無法呼叫本機`;
-    }
-    case "MIGRATION_BACKUP_PRESENT": {
-      const count = Number(p.count) || 0;
-      return isEn
-        ? `Detected ${count} legacy migration backup file(s) containing plaintext tokens. Remove or archive them securely after verifying the upgrade.`
-        : `偵測到 ${count} 個舊版遷移備份檔（內含明文 Token），確認升級正常後請於管理控制台清除或妥善封存`;
-    }
-    default:
-      return String(w.message || w.code || "");
+  if (w.messages && typeof w.messages === "object") {
+    const localized = w.messages[state.lang] || w.messages["zh-TW"] || w.messages.en;
+    if (localized) return String(localized);
   }
+  return String(w.message || w.code || "");
 }
 
 function syncLangFromSnapshot(snap, hostLocale = "") {
@@ -567,7 +516,8 @@ function bindEvents() {
   });
   document.getElementById("btn-setup")?.addEventListener("click", () => {
     if (state.snapshot?.setupUrl) {
-      app.openLink({ url: state.snapshot.setupUrl }).catch(() => {});
+      const sep = state.snapshot.setupUrl.includes("?") ? "&" : "?";
+      app.openLink({ url: `${state.snapshot.setupUrl}${sep}lang=${encodeURIComponent(state.lang)}` }).catch(() => {});
     }
   });
 

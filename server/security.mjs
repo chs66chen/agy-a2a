@@ -17,7 +17,7 @@ import http from "node:http";
 import https from "node:https";
 import path from "node:path";
 import crypto from "node:crypto";
-import { formatSecurityWarning } from "./i18n.mjs";
+import { formatSecurityWarning, formatSecurityWarningPair } from "./i18n.mjs";
 
 // 預設來源白名單：RFC1918 私有網段、Tailscale / CGNAT（100.64.0.0/10）與 IPv6 ULA
 export const DEFAULT_ALLOWED_CIDRS = Object.freeze([
@@ -732,9 +732,11 @@ export function withFileLock(filePath, fn, { timeoutMs = 5000, staleMs = 15000 }
     });
 
   asyncQueues.set(lockPath, run);
-  run.finally(() => {
-    if (asyncQueues.get(lockPath) === run) asyncQueues.delete(lockPath);
-  });
+  run
+    .finally(() => {
+      if (asyncQueues.get(lockPath) === run) asyncQueues.delete(lockPath);
+    })
+    .catch(() => {});
   return run;
 }
 
@@ -759,12 +761,23 @@ export class SlidingWindowLimiter {
     return this._fresh(key, Date.now()).length;
   }
 
+  _enforceCap() {
+    if (this.hits.size <= this.maxKeys) return;
+    this.prune();
+    // 若視窗內仍湧入超過上限的不重複 key，依插入順序驅逐最舊項目以防 O(N^2) 與記憶體膨脹
+    while (this.hits.size > this.maxKeys) {
+      const oldestKey = this.hits.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.hits.delete(oldestKey);
+    }
+  }
+
   record(key) {
     const now = Date.now();
     const list = this._fresh(key, now);
     list.push(now);
     this.hits.set(key, list);
-    if (this.hits.size > this.maxKeys) this.prune();
+    this._enforceCap();
     return list.length;
   }
 
@@ -774,7 +787,7 @@ export class SlidingWindowLimiter {
     if (list.length >= limit) return false;
     list.push(now);
     this.hits.set(key, list);
-    if (this.hits.size > this.maxKeys) this.prune();
+    this._enforceCap();
     return true;
   }
 
@@ -810,11 +823,13 @@ export function analyzeNetworkExposure({ host, allowedCidrs = [], interfaces = {
 
   if (bindAll4 || bindAll6) {
     const params = { host: host || "0.0.0.0" };
+    const messages = formatSecurityWarningPair("BIND_ALL_INTERFACES", params);
     warnings.push({
       level: "warn",
       code: "BIND_ALL_INTERFACES",
       params,
-      message: formatSecurityWarning("BIND_ALL_INTERFACES", params, locale),
+      message: messages[locale === "en" ? "en" : "zh-TW"],
+      messages,
     });
     const publicIfaces = ifaceAddrs.filter((a) => {
       if (a.family === 6 && !bindAll6) return false;
@@ -826,11 +841,13 @@ export function analyzeNetworkExposure({ host, allowedCidrs = [], interfaces = {
         interfaces: publicIfaces.map((a) => `${a.name}=${a.address}`),
         hasAllowlist,
       };
+      const pubMessages = formatSecurityWarningPair("PUBLIC_INTERFACE_EXPOSED", pubParams);
       warnings.push({
         level: hasAllowlist ? "warn" : "critical",
         code: "PUBLIC_INTERFACE_EXPOSED",
         params: pubParams,
-        message: formatSecurityWarning("PUBLIC_INTERFACE_EXPOSED", pubParams, locale),
+        message: pubMessages[locale === "en" ? "en" : "zh-TW"],
+        messages: pubMessages,
       });
     }
   }
@@ -838,20 +855,24 @@ export function analyzeNetworkExposure({ host, allowedCidrs = [], interfaces = {
   const bindNorm = normalizeIp(bindHost);
   if (bindNorm && !isPrivateNetworkIp(bindNorm.address)) {
     const params = { address: bindNorm.address };
+    const messages = formatSecurityWarningPair("BIND_PUBLIC_ADDRESS", params);
     warnings.push({
       level: "critical",
       code: "BIND_PUBLIC_ADDRESS",
       params,
-      message: formatSecurityWarning("BIND_PUBLIC_ADDRESS", params, locale),
+      message: messages[locale === "en" ? "en" : "zh-TW"],
+      messages,
     });
   }
 
   if (!hasAllowlist) {
+    const messages = formatSecurityWarningPair("NO_SOURCE_ALLOWLIST", {});
     warnings.push({
       level: "critical",
       code: "NO_SOURCE_ALLOWLIST",
       params: {},
-      message: formatSecurityWarning("NO_SOURCE_ALLOWLIST", {}, locale),
+      message: messages[locale === "en" ? "en" : "zh-TW"],
+      messages,
     });
   } else {
     const broad = allowedCidrs.filter((c) => {
@@ -864,11 +885,13 @@ export function analyzeNetworkExposure({ host, allowedCidrs = [], interfaces = {
     });
     if (broad.length > 0) {
       const params = { cidrs: broad };
+      const messages = formatSecurityWarningPair("ALLOWLIST_INCLUDES_PUBLIC", params);
       warnings.push({
         level: "critical",
         code: "ALLOWLIST_INCLUDES_PUBLIC",
         params,
-        message: formatSecurityWarning("ALLOWLIST_INCLUDES_PUBLIC", params, locale),
+        message: messages[locale === "en" ? "en" : "zh-TW"],
+        messages,
       });
     }
   }

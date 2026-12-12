@@ -29,7 +29,7 @@ const SERVER_SCRIPT = path.join(__dirname, "a2a_mcp_server.mjs");
 
 const INITIAL_TOKEN = "test_shared_token_9876543210_abcdef";
 
-const TOTAL_TESTS = 44;
+const TOTAL_TESTS = 48;
 let passCount = 0;
 function pass(label) {
   passCount++;
@@ -334,7 +334,7 @@ async function main() {
       clientInfo: { name: "test-client", version: "0.0.1" },
     });
     assert.equal(initResp.result.serverInfo.name, "antigravity-a2a");
-    assert.equal(initResp.result.serverInfo.version, "1.7.0");
+    assert.equal(initResp.result.serverInfo.version, "1.7.1");
     assert.ok(initResp.result.capabilities.resources, "initialize 必須宣告 resources capability");
     assert.deepEqual((await client.send("ping", {})).result, {});
     pass("initialize 與 ping");
@@ -863,7 +863,7 @@ rl.on("line", (line) => {
       const dashCallResp = await acpClient.send("tools/call", { name: "a2a_dashboard", arguments: {} });
       const dashSc = dashCallResp.result.structuredContent;
       assert.ok(dashSc, "a2a_dashboard 必須回傳 structuredContent");
-      assert.equal(dashSc.version, "1.7.0");
+      assert.equal(dashSc.version, "1.7.1");
       assert.ok(Array.isArray(dashSc.messages) && dashSc.messages.length >= 2);
       assert.equal(JSON.stringify(dashSc).includes(ACP_TOKEN), false, "看板快照絕不可包含 Token 明文");
 
@@ -1634,6 +1634,196 @@ rl.on("line", (line) => {
       assert.ok(dashHtml.includes("btn-lang"));
       assert.ok(dashHtml.includes("zh-TW") && dashHtml.includes("Security Warnings"));
       pass("新版看板資源包含雙語切換按鈕與中英文語系支援");
+
+      // 45. 網路防護加固：/health Host 驗證、缺 :port 拒絕、反向代理 Peer 專屬白名單、GetTask 限流與 Limiter 驅逐上限
+      const rebindHealth = await sendRawHttpRequest({
+        port: r3Port,
+        path: "/health",
+        headers: { Host: "evil.rebind.example" },
+      });
+      const rebindHealthJson = JSON.parse(rebindHealth.text);
+      assert.equal(rebindHealthJson.ok, true);
+      assert.equal(rebindHealthJson.advertisedUrl, undefined, "惡意 Host 呼叫 /health 不可洩漏本機位址與狀態");
+      assert.equal(rebindHealthJson.pendingTasks, undefined);
+
+      const noPortSetup = await sendRawHttpRequest({
+        port: r3Port,
+        path: "/setup",
+        headers: { Host: "127.0.0.1" },
+      });
+      assert.equal(noPortSetup.status, 403, "非 80 Port 時缺少 :port 的 Host 必須回 403");
+
+      // 使用獨立乾淨的 r4Client 測試代理 Peer 專屬白名單、GetTask 限流、413、並發寫入鎖與環境變數不污染
+      const r4Dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-a2a-r4-"));
+      const r4Cfg = path.join(r4Dir, "peers.json");
+      const r4Inbox = path.join(r4Dir, "inbox.json");
+      const r4Port = await findFreePort();
+      fs.writeFileSync(
+        r4Cfg,
+        JSON.stringify({
+          schemaVersion: 2,
+          inbound: { host: "127.0.0.1", port: r4Port, allowedCidrs: ["192.168.0.0/16", "100.64.0.0/10"] },
+          autoReply: { enabled: true },
+          peers: {},
+        })
+      );
+      const r4Client = createMcpClient(r4Cfg, r4Inbox, r4Port, {
+        OPENCLAW_A2A_AUTO_REPLY: "0",
+      });
+      try {
+        await waitForHealth(r4Port);
+        await r4Client.send("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "r4", version: "1" } });
+        const r4Html = await (await fetch(`http://127.0.0.1:${r4Port}/setup`)).text();
+        const r4Csrf = /const SETUP_CSRF_TOKEN = "([^"]+)"/.exec(r4Html)?.[1];
+        assert.ok(r4Csrf);
+
+        const guardedPeerToken = "agy_a2a_r4_peer_cidr_rl_token_abcdef123456";
+        const addGuarded = await fetch(`http://127.0.0.1:${r4Port}/api/peers`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-AGY-Setup-Token": r4Csrf },
+          body: JSON.stringify({
+            name: "r4-guarded",
+            url: "http://192.168.1.50:9900",
+            inboundToken: guardedPeerToken,
+            allowedCidrs: "100.64.0.0/10",
+            rateLimitPerMin: 2,
+          }),
+        });
+        assert.equal(addGuarded.status, 200);
+
+        const fwdBlockedByPeer = await sendRawHttpRequest({
+          port: r4Port,
+          method: "POST",
+          path: "/a2a/v1",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${guardedPeerToken}`,
+            "X-Forwarded-For": "192.168.1.99",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: "r4-xff", method: "GetTask", params: { id: "missing" } }),
+        });
+        assert.equal(fwdBlockedByPeer.status, 403, "反向代理轉發來源不在 Peer 專屬白名單時必須回 403");
+
+        const rlToken = "agy_a2a_r4_gettask_rl_token_abcdef123456789";
+        await fetch(`http://127.0.0.1:${r4Port}/api/peers`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-AGY-Setup-Token": r4Csrf },
+          body: JSON.stringify({
+            name: "r4-rl",
+            url: "http://192.168.1.51:9900",
+            inboundToken: rlToken,
+            rateLimitPerMin: 2,
+          }),
+        });
+        for (let i = 0; i < 2; i++) {
+          const okCall = await fetch(`http://127.0.0.1:${r4Port}/a2a/v1`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${rlToken}` },
+            body: JSON.stringify({ jsonrpc: "2.0", id: `rl-${i}`, method: "GetTask", params: { id: "no-such" } }),
+          });
+          assert.equal(okCall.status, 200);
+        }
+        const rlBlocked = await fetch(`http://127.0.0.1:${r4Port}/a2a/v1`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${rlToken}` },
+          body: JSON.stringify({ jsonrpc: "2.0", id: "rl-over", method: "GetTask", params: { id: "no-such" } }),
+        });
+        assert.equal(rlBlocked.status, 429, "GetTask 超過 Peer 頻率上限必須回 429");
+
+        const cappedLimiter = new security.SlidingWindowLimiter(60000, 5);
+        for (let i = 0; i < 20; i++) cappedLimiter.record(`10.0.0.${i}`);
+        assert.ok(cappedLimiter.hits.size <= 5, "SlidingWindowLimiter 必須強制維持 maxKeys 上限");
+        pass("網路防護加固：/health Host 驗證、缺 :port 拒絕、代理 Peer 白名單、GetTask 限流與 Limiter 驅逐上限");
+
+        // 46. HTTP 413 完整回應、併發寫入無遺失更新、環境變數不污染檔案與參數邊界一致
+        const hugePayload = JSON.stringify({ agentName: "A".repeat(270 * 1024) });
+        const res413 = await sendRawHttpRequest({
+          port: r4Port,
+          method: "POST",
+          path: "/api/setup",
+          headers: {
+            "Content-Type": "application/json",
+            "X-AGY-Setup-Token": r4Csrf,
+            "Content-Length": String(Buffer.byteLength(hugePayload)),
+          },
+          body: hugePayload,
+        });
+        assert.equal(res413.status, 413, "超過 256KB body 必須穩定回傳 HTTP 413 而非斷線");
+
+        await Promise.all([
+          fetch(`http://127.0.0.1:${r4Port}/api/peers`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-AGY-Setup-Token": r4Csrf },
+            body: JSON.stringify({ name: "r4-conc-a", url: "http://192.168.1.61:9900" }),
+          }),
+          fetch(`http://127.0.0.1:${r4Port}/api/peers`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-AGY-Setup-Token": r4Csrf },
+            body: JSON.stringify({ name: "r4-conc-b", url: "http://192.168.1.62:9900" }),
+          }),
+        ]);
+        const concCfg = JSON.parse(fs.readFileSync(r4Cfg, "utf8"));
+        assert.ok(concCfg.peers["r4-conc-a"] && concCfg.peers["r4-conc-b"], "並發新增 Peer 不可發生 Lost Update");
+
+        const badCfgTimeout = await r4Client.send("tools/call", {
+          name: "a2a_configure_peer",
+          arguments: { peer: "r4-conc-a", auto_reply_timeout_sec: 9999 },
+        });
+        assert.equal(badCfgTimeout.result.isError, true, "a2a_configure_peer 的 timeoutSec 超過 600 必須明確報錯");
+
+        await fetch(`http://127.0.0.1:${r4Port}/api/setup`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-AGY-Setup-Token": r4Csrf },
+          body: JSON.stringify({ agentName: "EnvCheck" }),
+        });
+        const persistedEnvCfg = JSON.parse(fs.readFileSync(r4Cfg, "utf8"));
+        assert.equal(persistedEnvCfg.autoReply.enabled, true, "環境變數覆寫值不可被永久寫回 peers.json");
+        assert.equal(persistedEnvCfg.inbound.agentName, "EnvCheck");
+        pass("HTTP 413 完整回應、並發寫入鎖、環境變數不污染檔案與參數邊界一致");
+      } finally {
+        await r4Client.closeStdinAndWaitExit(2000).catch(() => r4Client.close());
+        fs.rmSync(r4Dir, { recursive: true, force: true });
+      }
+
+      // 47. ACP_TIMEOUT 錯誤碼、單一來源雙語警示 messages 與 migrate.mjs --lang en
+      const cancelSent = [];
+      const timeoutClient = new AgyAcpClient();
+      timeoutClient.ensureStarted = async () => {};
+      timeoutClient.ensureSession = async () => "to-sess-1";
+      timeoutClient.isRunning = () => true;
+      timeoutClient._sendNotification = (m, p) => cancelSent.push({ m, p });
+      timeoutClient._sendRequest = async () => {
+        const e = new Error("timed out");
+        e.code = "ACP_TIMEOUT";
+        throw e;
+      };
+      await assert.rejects(
+        () => timeoutClient._runPromptInner({ contextId: "c1", taskId: "t1", text: "hi", fromPeer: "p1", config: {} }),
+        (err) => err && err.code === "ACP_TIMEOUT"
+      );
+      assert.equal(cancelSent.length, 1);
+      assert.equal(cancelSent[0].m, "session/cancel");
+
+      assert.ok(
+        enSetup.securityWarnings.every((w) => w.messages && w.messages["zh-TW"] && w.messages.en),
+        "每則 securityWarning 必須帶 messages['zh-TW'] 與 messages.en"
+      );
+      assert.ok(
+        enSetup.snippets?.envByLocale?.["zh-TW"] && enSetup.snippets?.envByLocale?.en,
+        "snippets.envByLocale 必須包含中英文版本"
+      );
+
+      const migrateEnHelp = spawnSync(process.execPath, [path.join(__dirname, "migrate.mjs"), "--lang", "en", "--help"], {
+        encoding: "utf8",
+      });
+      assert.equal(migrateEnHelp.status, 0);
+      assert.ok(migrateEnHelp.stdout.includes("AGY A2A Config Migration Tool"));
+      pass("ACP_TIMEOUT 錯誤碼、單一來源雙語警示 messages、envByLocale 與遷移 CLI 英文模式");
+
+      // 48. 新版看板 HTML 支援設定頁語系聯動（?lang=）與單一來源 messages
+      assert.ok(dashHtml.includes("lang="), "看板開啟 /setup 時應附帶 ?lang= 參數");
+      assert.ok(dashHtml.includes("messages"), "看板應支援讀取後端單一來源 w.messages");
+      pass("新版看板資源支援設定頁語系聯動與單一來源警示訊息");
     } finally {
       await r3Client.closeStdinAndWaitExit(2000).catch(() => r3Client.close());
       fs.rmSync(r3Dir, { recursive: true, force: true });

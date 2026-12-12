@@ -1,4 +1,4 @@
-# AGY A2A — Bidirectional Multi-Agent A2A Plugin for Antigravity (v1.7.0)
+# AGY A2A — Bidirectional Multi-Agent A2A Plugin for Antigravity (v1.7.1)
 
 **Language / 語言**: [繁體中文](README.md) | English
 
@@ -60,7 +60,7 @@ agy-a2a/
 │   ├── acp_client.mjs        # Persistent agy acp stdio client
 │   ├── setup_ui.mjs          # Local Web Setup Console HTML generator
 │   ├── dashboard.html        # Bundled self-contained MCP App dashboard
-│   └── test_a2a_mcp.mjs      # 44-case end-to-end, security, migration & i18n test suite
+│   └── test_a2a_mcp.mjs      # 48-case end-to-end, security, migration & i18n test suite
 └── app/                      # MCP App dashboard source & build script
     ├── package.json
     ├── build.mjs

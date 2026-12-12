@@ -334,7 +334,9 @@ export class AgyAcpClient {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`ACP 方法 ${method} 逾時（${timeoutMs} ms）`));
+        const timeoutErr = new Error(`ACP 方法 ${method} 逾時（${timeoutMs} ms）`);
+        timeoutErr.code = "ACP_TIMEOUT";
+        reject(timeoutErr);
       }, timeoutMs);
 
       this.pending.set(id, { resolve, reject, timer });
@@ -533,7 +535,7 @@ export class AgyAcpClient {
         stopReason: (result && result.stopReason) || "end_turn",
       };
     } catch (err) {
-      if (err && /逾時/.test(err.message)) {
+      if (err && err.code === "ACP_TIMEOUT") {
         try {
           this._sendNotification("session/cancel", { sessionId });
         } catch {}
