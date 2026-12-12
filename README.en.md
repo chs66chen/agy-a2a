@@ -6,14 +6,16 @@
 
 It includes a built-in **auxiliary sidebar live dashboard (MCP App)**, an **Inbound HTTP server (default port `9999`)**, **persistent `agy acp` auto-reply**, and a **local Web Setup Console (`/setup`)**.
 
-> [!WARNING]
-> **Network Security Recommendation: Use Only Inside a VPN or Private LAN**
+> [!CAUTION]
+> **CRITICAL WARNING: MUST BE USED ONLY INSIDE A PRIVATE LAN OR ENCRYPTED VPN!**
 >
-> The built-in Inbound A2A Server listens on plain **HTTP** (`0.0.0.0:9999` by default). Although all A2A RPC endpoints are protected by Bearer Token authentication (`crypto.timingSafeEqual`), it is **strongly recommended to run AGY A2A only inside a trusted private network**:
-> - **VPN environment**: e.g., Tailscale, WireGuard, ZeroTier, or another encrypted private overlay network
-> - **Private LAN / intranet**: a trusted home or office subnet with firewall rules restricting source IPs/subnets
+> The built-in Inbound A2A Server listens on plain **HTTP** (`0.0.0.0:9999` by default) and enables `agy acp` auto-reply by default. **NEVER** expose or port-forward port `9999` to the public internet or untrusted public Wi-Fi. **There is NO guarantee that this plugin will be free of bugs, outages, security vulnerabilities, or data leaks.**
 >
-> **Do not expose port `9999` directly to the public internet.** If cross-network access is required, use a VPN or terminate HTTPS/TLS at a reverse proxy.
+> Use ONLY inside:
+> - **A trusted private LAN / intranet**: a trusted home or office subnet with firewall rules restricting source IPs/subnets
+> - **An encrypted VPN environment**: e.g., Tailscale, WireGuard, ZeroTier, or another encrypted private overlay network
+>
+> If cross-network access is required, use a VPN or place it behind an HTTPS/TLS reverse proxy with strict access controls. See the [Disclaimer](#disclaimer) below.
 
 ---
 
@@ -185,6 +187,15 @@ cd app
 npm install
 npm run build
 ```
+
+---
+
+## Disclaimer
+
+- **Internal Network / VPN ONLY**: This project is an experimental multi-agent integration tool and **MUST ONLY** be used inside a trusted private LAN (intranet) or encrypted VPN environment. **Never** expose this service directly to the public internet.
+- **No Guarantee Against Issues**: This software is provided **"AS IS"** under the MIT License, **without warranty of any kind**, express or implied, including but not limited to reliability, availability, security, accuracy, merchantability, or fitness for a particular purpose. The authors and contributors **do not guarantee** that this plugin is free from bugs, crashes, credential or data leaks, unintended agent actions, prompt injection, or any other operational or security issues.
+- **Assume All Risk**: You assume full responsibility and risk for any direct, indirect, incidental, or consequential damages resulting from using, misconfiguring, exposing to the public internet, integrating with third-party agents, or enabling unattended auto-reply.
+- **Auto-Reply Caution**: Before enabling `agy acp` auto-reply, evaluate the sensitivity of files in your workspace and the trustworthiness of connected peers. Using a dedicated, isolated workspace directory (or disabling auto-reply in favor of manual replies) is strongly recommended.
 
 ---
 

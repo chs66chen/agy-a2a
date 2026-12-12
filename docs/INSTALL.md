@@ -4,14 +4,14 @@
 
 本文件說明如何在 **Windows**、**macOS** 與 **Linux** 上安裝、設定、驗證並串接 **AGY A2A**（Antigravity 雙向多代理外掛 v1.4.0）。
 
-> [!WARNING]
-> **網路環境與安全前提（強烈建議）**
+> [!CAUTION]
+> **嚴重警告：本外掛「一定只能在受信任內網或加密 VPN 環境內使用」！**
 >
-> AGY A2A 的本機 Inbound Server 預設使用明文 **HTTP** 協定監聽 Port `9999`。為保障對話內容與 Bearer Token 安全，**建議僅在下列環境內使用**：
-> - **VPN 環境**：如 Tailscale、WireGuard、ZeroTier 等加密虛擬私人網路
-> - **區域內網（LAN）**：家庭或公司內部受信任的私有網段
+> AGY A2A 的本機 Inbound Server 預設使用明文 **HTTP** 協定監聽 Port `9999`，且預設啟用 `agy acp` 自動即時回覆。**絕對禁止**將 Port `9999` 開放或轉發至公開網際網路。僅允許於下列環境內使用：
+> - **受信任的區域內網（LAN）**：家庭或公司內部私有網段（並建議搭配防火牆限制來源）
+> - **加密 VPN 環境**：如 Tailscale、WireGuard、ZeroTier 等加密虛擬私人網路
 >
-> **請勿直接將 Port `9999` 開放或轉發至公開網際網路。** 若需要跨網存取，請務必透過 VPN 連線，或於反向代理層（如 Caddy / Nginx）啟用 HTTPS。
+> **免責聲明**：本軟體依「現況（AS IS）」提供，**不保證不會發生故障、安全漏洞、資料外洩或誤執行等任何問題**，使用風險由使用者自行承擔。完整條文請參閱 [README.md 免責聲明](../README.md#免責聲明disclaimer)。
 
 ---
 

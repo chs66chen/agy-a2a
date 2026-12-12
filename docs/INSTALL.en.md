@@ -4,14 +4,14 @@
 
 This guide covers how to install, configure, verify, and connect **AGY A2A** (Bidirectional Multi-Agent A2A Plugin for Antigravity, v1.4.0) on **Windows**, **macOS**, and **Linux**.
 
-> [!WARNING]
-> **Network Environment & Security Prerequisite (Strongly Recommended)**
+> [!CAUTION]
+> **CRITICAL WARNING: MUST BE USED ONLY INSIDE A TRUSTED PRIVATE LAN OR ENCRYPTED VPN!**
 >
-> AGY A2A's built-in Inbound HTTP server listens on plain **HTTP** (port `9999` by default). To protect your messages and Bearer Tokens, **use AGY A2A only inside**:
-> - **A VPN environment**: e.g., Tailscale, WireGuard, ZeroTier, or another encrypted private overlay network
-> - **A private LAN / intranet**: a trusted home or office subnet
+> AGY A2A's built-in Inbound HTTP server listens on plain **HTTP** (port `9999` by default) and enables `agy acp` auto-reply by default. **NEVER** expose or port-forward port `9999` directly to the public internet. Use ONLY inside:
+> - **A trusted private LAN / intranet**: a trusted home or office subnet (with firewall rules restricting source IPs)
+> - **An encrypted VPN environment**: e.g., Tailscale, WireGuard, ZeroTier, or another encrypted private overlay network
 >
-> **Do not expose or port-forward port `9999` directly to the public internet.** If cross-network connectivity is needed, use a VPN or put an HTTPS/TLS reverse proxy (such as Caddy or Nginx) in front of it.
+> **Disclaimer**: This software is provided **"AS IS"** without warranty of any kind. **There is NO guarantee against bugs, outages, security vulnerabilities, data leaks, or unintended agent actions.** You assume all risks. See the full [Disclaimer in README.en.md](../README.en.md#disclaimer).
 
 ---
 
