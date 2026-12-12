@@ -1,0 +1,76 @@
+# Changelog
+
+**Language / 語言**: [繁體中文](CHANGELOG.md) | English | [Back to README](README.en.md)
+
+> [!CAUTION]
+> **CRITICAL WARNING: AGY A2A MUST ONLY be used inside a trusted private LAN or encrypted VPN (e.g., Tailscale, WireGuard, ZeroTier). NEVER expose it directly to the public internet!**
+> This software is provided **"AS IS"** without warranty of any kind. There is no guarantee against bugs, outages, security vulnerabilities, data leaks, or unintended agent actions.
+
+---
+
+## [v1.7.1] - 2026-12-12
+
+### Security
+- **Consistent proxy-aware peer allowlist & auth throttling**: Forwarded proxy source IPs (`sourceIps`) are now checked against per-peer `allowedCidrs`, and 401 auth failure rate limiting normalizes IPv4-mapped IPv6 addresses into canonical keys.
+- **`GET /health` DNS Rebinding guard**: Added `isAllowedLocalHostHeader` check so malicious origins cannot read local addresses or task counts via DNS rebinding; non-80 ports now require an explicit matching `:port` in the `Host` header.
+- **Unified per-peer RPC rate limiting**: Applied `peerRequestLimiter` to all authenticated A2A JSON-RPC methods (`SendMessage`, `GetTask`, `CancelTask`, and unknown methods) to prevent polling-driven disk I/O exhaustion.
+- **Bounded rate-limiter eviction**: Added `_enforceCap()` to `SlidingWindowLimiter` to evict oldest entries when `maxKeys` is exceeded, preventing unbounded memory growth and O(N^2) pruning.
+- **Clean `HTTP 413` responses**: `readRequestBody()` now calls `req.pause()` on oversized payloads so the server reliably returns `HTTP 413` JSON with `Connection: close` instead of dropping the socket.
+
+### Changed & Fixed
+- **File-locked config read-modify-write**: Added `loadRawConfig()` and `mutateConfig()` so all `peers.json` mutations (`/api/setup`, `/api/peers`, `/api/generate-token`, `DELETE /api/peers/:name`, `a2a_configure_peer`, `a2a_generate_token`) run atomically inside a cross-process lock, eliminating lost updates.
+- **No env-override writeback**: Runtime overrides (`OPENCLAW_A2A_PORT`, `OPENCLAW_A2A_AUTO_REPLY`) and the default `agyPath` are no longer persisted back into `peers.json` on save.
+- **Node.js v26 unhandled rejection fix**: Attached `.catch(() => {})` to `run.finally(...)` in `withFileLock()` to prevent crashes when a locked mutation throws.
+- **Inbox read cache**: Added `mtime`/`size` in-memory caching to `loadInboxStore()` (invalidated on write).
+- **Consistent validation & dead-code removal**: Aligned `a2a_configure_peer` bounds (`auto_reply_timeout_sec`: `5-600`, `blocking_wait_ms`: `0-300000`) with `/api/setup`; removed unused `writeSensitiveFile()`, `DEFAULT_TOKEN_ENV`, and `DEFAULT_WORKSPACE`.
+- **Locale-independent ACP timeout handling**: `acp_client.mjs` now triggers `session/cancel` using `err.code === "ACP_TIMEOUT"` instead of matching a localized regex.
+
+### Internationalization (i18n)
+- Single-source-of-truth bilingual security warnings (`messages["zh-TW"]` and `messages.en`) via `formatSecurityWarningPair()`, removing duplicated formatting logic from `/setup` and the dashboard.
+- Fixed double HTML escaping in `/setup`'s `sourceLabel()`.
+- Live language switching in `/setup` now also switches `.env` snippet comments via `snippets.envByLocale`.
+- Opening Settings from the sidebar dashboard appends `?lang=<locale>` to keep `/setup` synchronized.
+- Added `--lang <auto|zh-TW|en>` to `server/migrate.mjs` CLI and bilingual messages for `/api/setup` errors and `a2a_app_*` responses.
+
+### Tests
+- Expanded automated test suite to **48 tests** (Tests 45–48 cover the new network guards, concurrency locking, HTTP 413, env isolation, `ACP_TIMEOUT`, and i18n sync). All 48 pass in both the repository and the local installed plugin.
+
+---
+
+## [v1.7.0] - 2026-12-12
+
+### Added
+- **Bilingual UI & Auto-Reply (`zh-TW` / `en`)**:
+  - Added shared `server/i18n.mjs` module with `auto` / `zh-TW` / `en` normalization, system locale detection, and bilingual formatting for all 9 security warning codes.
+  - Added `locale` (`"auto" | "zh-TW" | "en"`) to `peers.json` (defaults to `"auto"`, keeping `schemaVersion: 2`).
+  - Added instant `繁中 / EN` toggle in `/setup` (persisted in `localStorage`) with `?lang=en|zh-TW` query parameter support.
+  - Added `中 / EN` toggle in the MCP App sidebar dashboard with host locale auto-detection.
+  - Updated `buildUntrustedPrompt()` in `acp_client.mjs` to respond in English or Traditional Chinese according to the resolved locale.
+- Expanded automated test suite to **44 tests** (Tests 43–44).
+
+---
+
+## [v1.6.0] - 2026-12-12
+
+### Security
+- **Independent inbound/outbound tokens & isolation**: Removed the global shared token in favor of per-peer `inboundToken` / `outboundToken`, optional per-peer `allowedCidrs`, and per-peer rate limits. Isolated inbox tasks and ACP sessions by `${fromPeer}:${contextId}`.
+- **Fail-closed allowlist & reverse-proxy protection**: Defaults to RFC1918 private ranges, Tailscale (`100.64.0.0/10`), and IPv6 ULA. Blocks `/setup` and `/api/*` when proxy forwarding headers are present, and validates forwarded client IPs on inbound RPC calls.
+- **Zero-TOCTOU outbound SSRF guard**: Added `safeHttpRequest` in `server/security.mjs` with custom DNS `lookup` validation, `agent: false`, no 3xx redirect following, and streaming response size limits.
+- **Hardened local Setup Console**: Enforced `Host` (DNS Rebinding), `Origin` / `Sec-Fetch-Site`, `X-AGY-Setup-Token` CSRF, `application/json`, and per-request CSP `nonce` (removed `script-src 'unsafe-inline'`). Made `agyPath` read-only via Web API.
+- **ACP child process hardening**: Exposed zero tools/resources in ACP child mode (`AGY_A2A_ACP_CHILD=1`), stripped A2A/token env vars, blocked `.js/.mjs/.cjs` script paths by default, wrapped incoming prompts in `<untrusted_a2a_message>`, and capped streamed chunks at 128 KB.
+- **Removed ad-hoc target overrides**: Removed `url`, `rpc_path`, `card_path`, and `token` override arguments from MCP tools.
+- **Token hygiene & NAT-safe throttling**: Detects duplicate inbound tokens, shared in/out tokens, missing inbound tokens, and leftover migration backups (with one-click backup cleanup in `/setup`).
+
+### Added
+- **Automatic & CLI migration tool (`server/migrate.mjs`)**: Automatically migrates schema v1 configs and inboxes to v2 on startup (with `.v1.bak-*` backups and atomic writes); supports `--dry-run`, `--no-backup`, and `--json`.
+- Expanded automated test suite to **42 tests**.
+
+---
+
+## [v0.1.0] - 2026-12-12 (superseded & removed by v1.7.1)
+
+### Initial Features
+- Zero-runtime-dependency Node.js bidirectional **A2A v1.0** MCP server (with v0.3 legacy fallback).
+- Built-in Inbound HTTP server (default `0.0.0.0:9999`) and persistent `agy acp` auto-reply.
+- MCP App auxiliary sidebar dashboard and local Web Setup Console (`/setup`).
+- Bilingual Traditional Chinese / English README and installation guides.

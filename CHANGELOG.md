@@ -1,0 +1,76 @@
+# 版本變更紀錄（CHANGELOG）
+
+**語言 / Language**: 繁體中文 | [English](CHANGELOG.en.md) | [返回 README](README.md)
+
+> [!CAUTION]
+> **嚴重警告：AGY A2A 僅限於受信任的區域內網（LAN）或加密 VPN 環境（如 Tailscale、WireGuard、ZeroTier）內使用，嚴禁直接暴露於公開網際網路！**
+> 本軟體依「現況（AS IS）」提供，不保證不會發生故障、安全漏洞、資料外洩或誤執行等任何問題。
+
+---
+
+## [v1.7.1] - 2026-12-12
+
+### 安全性強化（Security）
+- **反向代理來源 IP 一致性驗證**：反向代理轉發來源 IP（`sourceIps`）同步納入 Peer 專屬 `allowedCidrs` 檢查，並統一正規化 401 認證失敗速率限制 key（防範 IPv4-mapped IPv6 分桶繞過）。
+- **`GET /health` DNS Rebinding 防護**：補上 `isAllowedLocalHostHeader` 驗證，防止惡意網頁透過 DNS Rebinding 讀取本機位址與任務狀態；非 80 埠號時強制要求 `Host` 標頭明確帶有正確 `:port`。
+- **全 RPC 方法統一限流**：`peerRequestLimiter` 涵蓋全部已認證 A2A JSON-RPC 方法（`SendMessage`、`GetTask`、`CancelTask` 及未知方法），防止異常輪詢造成磁碟 I/O 阻塞。
+- **速率限制器容量上限**：`SlidingWindowLimiter` 新增 `_enforceCap()` 驅逐最舊 key，避免視窗內大量不同 IP 導致無界記憶體膨脹與效能退化。
+- **完整的 `HTTP 413` 回應**：`readRequestBody()` 超限時改以 `req.pause()` 暫停讀取，確保外層完整送出 `HTTP 413` JSON 回應並以 `Connection: close` 關閉連線。
+
+### 架構與可靠性（Changed / Fixed）
+- **鎖內原子讀改寫（消除併發競態）**：新增 `loadRawConfig()` 與 `mutateConfig()`，所有 `peers.json` 寫入（`/api/setup`、`/api/peers`、`/api/generate-token`、`DELETE /api/peers/:name`、`a2a_configure_peer`、`a2a_generate_token`）統一於跨程序檔案鎖內讀改寫，避免並行遺失更新（Lost Update）。
+- **避免環境變數寫回污染**：環境變數覆寫值（`OPENCLAW_A2A_PORT`、`OPENCLAW_A2A_AUTO_REPLY`）與預設 `agyPath` 不再於儲存設定時永久寫回 `peers.json`。
+- **修復 Node.js v26 Unhandled Rejection 隱患**：於 `withFileLock()` 的 `run.finally(...)` 補上 `.catch(() => {})`，避免鎖內拋錯時導致程序異常中止。
+- **收件匣讀取快取**：為 `loadInboxStore()` 新增 `mtime`/`size` 記憶體快取（寫入時自動失效）。
+- **統一參數驗證與清理死碼**：`a2a_configure_peer` 的 `auto_reply_timeout_sec`（`5~600`）與 `blocking_wait_ms`（`0~300000`）邊界與 `/api/setup` 一致；移除未使用的 `writeSensitiveFile()`、`DEFAULT_TOKEN_ENV`、`DEFAULT_WORKSPACE`。
+- **ACP 逾時判斷解耦**：`acp_client.mjs` 改以結構化錯誤碼 `err.code === "ACP_TIMEOUT"` 觸發 `session/cancel`，不再依賴中文字串正則。
+
+### 多語系收斂（i18n）
+- 安全警示改由後端 `formatSecurityWarningPair()` 單一來源提供 `messages["zh-TW"]` 與 `messages.en`，移除 `/setup` 與看板重複的翻譯邏輯。
+- 修正 `/setup` `sourceLabel()` 的雙重 HTML 轉義。
+- `/setup` 即時切換語系時，第 5 區 `.env` 範本註解同步切換（`snippets.envByLocale`）。
+- 輔助側邊欄看板點擊「設定頁 / Settings」時自動附帶 `?lang=<locale>`，與 `/setup` 語系連動。
+- `server/migrate.mjs` CLI 新增 `--lang <auto|zh-TW|en>` 雙語說明與報告輸出；補齊 `/api/setup` 錯誤與 `a2a_app_*` 狀態雙語文案。
+
+### 測試（Tests）
+- 測試套件擴充至 **48 項**（新增 Test 45–48 覆蓋本輪全部網路防護、併發鎖、413、環境變數隔離、`ACP_TIMEOUT` 與雙語聯動），倉庫與本機外掛皆全數通過。
+
+---
+
+## [v1.7.0] - 2026-12-12
+
+### 新增（Added）
+- **繁體中文（`zh-TW`）/ 英文（`en`）雙語多語系支援**：
+  - 新增共用語系模組 `server/i18n.mjs`，支援 `auto` / `zh-TW` / `en` 正規化、系統語系偵測與全部 9 種安全警示碼雙語格式化。
+  - 設定檔 `peers.json` 新增 `locale` 欄位（預設 `"auto"`，維持 `schemaVersion: 2` 不觸發重複遷移）。
+  - 本機 Web 管理控制台（`/setup`）右上角新增 `繁中 / EN` 即時切換按鈕（記憶於 `localStorage`），並支援 URL `?lang=en` / `?lang=zh-TW`。
+  - 輔助側邊欄即時看板（MCP App）新增 `中 / EN` 切換按鈕並支援自動偵測 Host 語系。
+  - `agy acp` 自動回覆提示詞（`buildUntrustedPrompt`）依設定語系輸出繁體中文或英文指示。
+- 測試套件擴充至 **44 項**（新增 Test 43–44）。
+
+---
+
+## [v1.6.0] - 2026-12-12
+
+### 安全性強化（Security）
+- **獨立收發 Token 與來源隔離**：移除全域共用 Token，每個 Peer 獨立設定 `inboundToken` / `outboundToken`、專屬來源白名單（`allowedCidrs`）與頻率上限；收件匣與 ACP Session 以 `${fromPeer}:${contextId}` 隔離。
+- **Fail-Closed 來源白名單與反向代理防護**：預設僅允許 RFC1918 私有網段、Tailscale（`100.64.0.0/10`）與 IPv6 ULA；偵測到代理轉發標頭時封鎖 `/setup` 與 `/api/*`，並嚴格驗證轉發來源 IP。
+- **零 TOCTOU Outbound SSRF 防護**：`server/security.mjs` 實作 `safeHttpRequest`，於連線層自訂 DNS `lookup` 並鎖定 `agent: false`、拒絕跟隨 3xx 重導向與串流大小上限。
+- **本機管理控制台強化**：`/setup` 與 `/api/*` 強制驗證 `Host`（DNS Rebinding）、`Origin` / `Sec-Fetch-Site`、`X-AGY-Setup-Token` CSRF、`application/json` 與每次請求隨機 CSP `nonce`（移除 `script-src 'unsafe-inline'`）；`agyPath` 改為唯讀。
+- **ACP 子程序隔離**：ACP 子程序模式（`AGY_A2A_ACP_CHILD=1`）不暴露任何 MCP 工具或資源、剔除所有 A2A 與 Token 環境變數、預設禁止 `.js/.mjs/.cjs` 腳本路徑，並加上 `<untrusted_a2a_message>` 防護標籤與 128KB 串流上限。
+- **移除工具參數覆寫**：移除 MCP 工具的 ad-hoc `url`、`rpc_path`、`card_path`、`token` 覆寫參數，防止模型被誘導連線至任意目標。
+- **Token 衛生與 NAT 友善限流**：偵測重複 Inbound Token、收發同組、缺失 Inbound Token 與殘留遷移備份檔，並於 `/setup` 提供一鍵清除備份檔功能。
+
+### 新增（Added）
+- **自動與 CLI 升級遷移程式（`server/migrate.mjs`）**：啟動時自動將 schema v1 遷移至 v2（含 `.v1.bak-*` 備份與原子寫入），支援 `--dry-run` 預覽、`--no-backup` 與 `--json`。
+- 測試套件擴充至 **42 項**。
+
+---
+
+## [v0.1.0] - 2026-12-12（已由 v1.7.1 取代並移除）
+
+### 初始功能
+- 零執行期依賴 Node.js 雙向 **A2A v1.0** MCP Server（自動相容 v0.3 legacy 方法）。
+- 內建 Inbound HTTP Server（預設 `0.0.0.0:9999`）與 `agy acp` 常駐自動即時回覆。
+- MCP App 輔助側邊欄即時看板與本機 Web 管理控制台（`/setup`）。
+- 繁體中文／英文雙語 README 與詳細安裝教學文件。

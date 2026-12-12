@@ -1,6 +1,6 @@
 # AGY A2A — Antigravity 雙向多代理外掛（v1.7.1）
 
-**語言 / Language**: 繁體中文 | [English](README.en.md)
+**語言 / Language**: 繁體中文 | [English](README.en.md) | [版本紀錄](CHANGELOG.md)
 
 **AGY A2A** 是一個零執行期依賴（Zero-dependency Node.js）的 Antigravity 外掛，透過標準 **Agent-to-Agent (A2A v1.0)** JSON-RPC 2.0 協定（並於遠端回傳 `-32601` 時自動相容 **v0.3 legacy** 方法），實現 **Antigravity 與 OpenClaw、Hermes 等多個代理的雙向通訊**。
 
@@ -43,6 +43,8 @@ agy-a2a/
 ├── peers.example.json        # 設定檔範例（不含真實連線與 Token）
 ├── README.md                 # 專案說明文件（繁體中文）
 ├── README.en.md              # 專案說明文件（英文）
+├── CHANGELOG.md              # 版本變更紀錄（繁體中文）
+├── CHANGELOG.en.md           # 版本變更紀錄（英文）
 ├── LICENSE                   # MIT 授權條款
 ├── docs/
 │   ├── INSTALL.md            # 詳細安裝教學（繁體中文）

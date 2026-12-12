@@ -1,6 +1,6 @@
 # AGY A2A — Bidirectional Multi-Agent A2A Plugin for Antigravity (v1.7.1)
 
-**Language / 語言**: [繁體中文](README.md) | English
+**Language / 語言**: [繁體中文](README.md) | English | [Changelog](CHANGELOG.en.md)
 
 **AGY A2A** is a zero-runtime-dependency Node.js plugin for Antigravity that enables bidirectional communication between **Antigravity and other agents (such as OpenClaw and Hermes)** over the standard **Agent-to-Agent (A2A v1.0)** JSON-RPC 2.0 protocol (with automatic fallback to **v0.3 legacy** methods when a remote peer returns `-32601`).
 
@@ -43,6 +43,8 @@ agy-a2a/
 ├── peers.example.json        # Example config template (no real IPs or tokens)
 ├── README.md                 # Documentation (Traditional Chinese)
 ├── README.en.md              # Documentation (English — this file)
+├── CHANGELOG.md              # Release notes & changelog (Traditional Chinese)
+├── CHANGELOG.en.md           # Release notes & changelog (English)
 ├── LICENSE                   # MIT License
 ├── docs/
 │   ├── INSTALL.md            # Installation guide (Traditional Chinese)
