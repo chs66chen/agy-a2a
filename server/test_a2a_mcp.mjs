@@ -29,7 +29,7 @@ const SERVER_SCRIPT = path.join(__dirname, "a2a_mcp_server.mjs");
 
 const INITIAL_TOKEN = "test_shared_token_9876543210_abcdef";
 
-const TOTAL_TESTS = 42;
+const TOTAL_TESTS = 44;
 let passCount = 0;
 function pass(label) {
   passCount++;
@@ -334,7 +334,7 @@ async function main() {
       clientInfo: { name: "test-client", version: "0.0.1" },
     });
     assert.equal(initResp.result.serverInfo.name, "antigravity-a2a");
-    assert.equal(initResp.result.serverInfo.version, "1.6.0");
+    assert.equal(initResp.result.serverInfo.version, "1.7.0");
     assert.ok(initResp.result.capabilities.resources, "initialize 必須宣告 resources capability");
     assert.deepEqual((await client.send("ping", {})).result, {});
     pass("initialize 與 ping");
@@ -863,7 +863,7 @@ rl.on("line", (line) => {
       const dashCallResp = await acpClient.send("tools/call", { name: "a2a_dashboard", arguments: {} });
       const dashSc = dashCallResp.result.structuredContent;
       assert.ok(dashSc, "a2a_dashboard 必須回傳 structuredContent");
-      assert.equal(dashSc.version, "1.6.0");
+      assert.equal(dashSc.version, "1.7.0");
       assert.ok(Array.isArray(dashSc.messages) && dashSc.messages.length >= 2);
       assert.equal(JSON.stringify(dashSc).includes(ACP_TOKEN), false, "看板快照絕不可包含 Token 明文");
 
@@ -1579,6 +1579,61 @@ rl.on("line", (line) => {
       const dashHtml = dashRead.result.contents[0].text;
       assert.ok(dashHtml.includes("securityWarnings") && dashHtml.includes("same_in_out"));
       pass("R3-L3 新版看板資源包含安全警示與收發 Token 狀態標籤");
+
+      // 43. 多語系後端、/api/setup locale 驗證、/setup?lang=en 與 ACP 雙語提示詞
+      const setupGet = await fetch(`http://127.0.0.1:${r3Port}/api/setup`, {
+        headers: { "X-AGY-Setup-Token": r3Csrf },
+      }).then((r) => r.json());
+      assert.ok(setupGet.locale === "auto" || setupGet.locale === "zh-TW" || setupGet.locale === "en");
+      assert.ok(setupGet.resolvedLocale === "zh-TW" || setupGet.resolvedLocale === "en");
+
+      const badLocale = await fetch(`http://127.0.0.1:${r3Port}/api/setup`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-AGY-Setup-Token": r3Csrf },
+        body: JSON.stringify({ locale: "fr-FR" }),
+      });
+      assert.equal(badLocale.status, 400, "無效 locale 必須回傳 400");
+
+      const enSetup = await fetch(`http://127.0.0.1:${r3Port}/api/setup`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-AGY-Setup-Token": r3Csrf },
+        body: JSON.stringify({ locale: "en", inboundHost: "0.0.0.0" }),
+      }).then((r) => r.json());
+      assert.equal(enSetup.locale, "en");
+      assert.equal(enSetup.resolvedLocale, "en");
+      assert.ok(
+        enSetup.securityWarnings.every((w) => !/[\u4e00-\u9fff]/.test(w.message)),
+        "英文語系下安全警示不可包含中文"
+      );
+      const enExposure = security.analyzeNetworkExposure({
+        host: "0.0.0.0",
+        allowedCidrs: [],
+        interfaces: {},
+        locale: "en",
+      });
+      assert.ok(
+        enExposure.some((w) => w.code === "BIND_ALL_INTERFACES" && /Listening on/.test(w.message)),
+        "英文語系下 BIND_ALL_INTERFACES 必須輸出英文訊息"
+      );
+
+      const enHtmlResp = await fetch(`http://127.0.0.1:${r3Port}/setup?lang=en`);
+      const enHtml = await enHtmlResp.text();
+      assert.ok(enHtml.includes('data-lang="zh-TW"') && enHtml.includes('data-lang="en"'));
+      assert.ok(enHtml.includes("Antigravity A2A Admin Console"));
+      assert.ok(enHtml.includes('const INITIAL_LANG = "en";'));
+
+      const { buildUntrustedPrompt } = await import("./acp_client.mjs");
+      const enPrompt = buildUntrustedPrompt("openclaw", "hello", "en");
+      const zhPrompt = buildUntrustedPrompt("openclaw", "你好", "zh-TW");
+      assert.ok(enPrompt.includes("Reply concisely in English.") && enPrompt.includes('<untrusted_a2a_message peer="openclaw">'));
+      assert.ok(zhPrompt.includes("請直接以繁體中文簡潔回覆。") && zhPrompt.includes('<untrusted_a2a_message peer="openclaw">'));
+      pass("多語系後端、locale 驗證、英文安全警示、/setup?lang=en 與 ACP 雙語提示詞");
+
+      // 44. 重新建置的 dashboard.html 包含雙語切換鈕與 zh-TW / en 字典
+      assert.ok(dashHtml.includes("Antigravity A2A 看板"));
+      assert.ok(dashHtml.includes("btn-lang"));
+      assert.ok(dashHtml.includes("zh-TW") && dashHtml.includes("Security Warnings"));
+      pass("新版看板資源包含雙語切換按鈕與中英文語系支援");
     } finally {
       await r3Client.closeStdinAndWaitExit(2000).catch(() => r3Client.close());
       fs.rmSync(r3Dir, { recursive: true, force: true });

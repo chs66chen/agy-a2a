@@ -1,5 +1,6 @@
 {
   "schemaVersion": 2,
+  "locale": "auto",
   "defaultPeer": "openclaw",
   "inbound": {
     "enabled": true,

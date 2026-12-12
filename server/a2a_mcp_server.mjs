@@ -1,5 +1,5 @@
 /**
- * AGY A2A 雙向 MCP Server（零依賴 Node.js 實作 v1.6.0）
+ * AGY A2A 雙向 MCP Server（零依賴 Node.js 實作 v1.7.0）
  *
  * 功能特色：
  * 1. Outbound（Antigravity → 遠端代理）：支援 A2A v1.0 JSON-RPC 2.0，
@@ -42,6 +42,7 @@ import {
   normalizeIp,
 } from "./security.mjs";
 import { migrateConfigObject, migrateInboxObject, migrateFiles, isValidPeerName } from "./migrate.mjs";
+import { normalizeLocale, resolveLocale, formatSecurityWarning, tServer } from "./i18n.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -51,7 +52,7 @@ const IS_DAEMON = process.argv.includes("--daemon");
 // ACP 子程序模式：由常駐 agy acp 載入時不啟動 Inbound、不執行遷移，且不提供任何 MCP 工具
 const IS_ACP_CHILD =
   process.env.OPENCLAW_A2A_INBOUND_DISABLED === "1" || process.env.AGY_A2A_ACP_CHILD === "1";
-const PLUGIN_VERSION = "1.6.0";
+const PLUGIN_VERSION = "1.7.0";
 
 // 設定檔與收件匣檔案路徑（可由環境變數覆寫，方便測試與多環境部署）
 const CONFIG_PATH = process.env.OPENCLAW_A2A_CONFIG
@@ -362,39 +363,49 @@ function analyzeTokenHygiene(config) {
  * 彙整網路曝露與 Token 衛生警示（不含任何 Token 明文）。
  */
 function buildSecurityWarnings(config) {
+  const loc = resolveLocale(config.locale);
   const warnings = analyzeNetworkExposure({
     host: serverState.listening ? serverState.listenHost : config.inbound.host,
     allowedCidrs: config.inbound.allowedCidrs,
     interfaces: os.networkInterfaces(),
+    locale: loc,
   });
   const hygiene = analyzeTokenHygiene(config);
   for (const group of hygiene.duplicateInbound) {
+    const params = { peers: group };
     warnings.push({
       level: "critical",
       code: "DUPLICATE_INBOUND_TOKEN",
-      message: `Peer ${group.join("、")} 使用相同的 Inbound Token，無法區分來源身分，請為各 Peer 輪替獨立 Token`,
+      params,
+      message: formatSecurityWarning("DUPLICATE_INBOUND_TOKEN", params, loc),
     });
   }
   if (hygiene.sameInOut.length > 0) {
+    const params = { peers: hygiene.sameInOut };
     warnings.push({
       level: "warn",
       code: "SAME_TOKEN_BOTH_DIRECTIONS",
-      message: `Peer ${hygiene.sameInOut.join("、")} 收發使用同一組 Token，任一端外洩即雙向失守，建議分開設定`,
+      params,
+      message: formatSecurityWarning("SAME_TOKEN_BOTH_DIRECTIONS", params, loc),
     });
   }
   if (hygiene.missingInbound.length > 0) {
+    const params = { peers: hygiene.missingInbound };
     warnings.push({
       level: "info",
       code: "MISSING_INBOUND_TOKEN",
-      message: `Peer ${hygiene.missingInbound.join("、")} 尚未設定 Inbound Token，對方無法呼叫本機`,
+      params,
+      message: formatSecurityWarning("MISSING_INBOUND_TOKEN", params, loc),
     });
   }
   const backups = listMigrationBackups();
   if (backups.length > 0) {
+    const params = { count: backups.length };
     warnings.push({
       level: "warn",
       code: "MIGRATION_BACKUP_PRESENT",
-      message: `偵測到 ${backups.length} 個舊版遷移備份檔（內含明文 Token），確認升級正常後請於管理控制台清除或妥善封存`,
+      params,
+      message: formatSecurityWarning("MIGRATION_BACKUP_PRESENT", params, loc),
     });
   }
   return warnings;
@@ -501,19 +512,22 @@ function getInboundUrls(config = loadConfig()) {
  * - Outbound Token：Antigravity 呼叫對方時使用
  */
 function buildOpenClawSnippets(config, includePlainToken = false) {
+  const loc = resolveLocale(config.locale);
   const urls = getInboundUrls(config);
   const peerName = config.defaultPeer || "";
   const peer = peerName ? config.peers[peerName] : null;
   const inbound = getPeerInbound(peer).token;
   const outbound = getPeerOutbound(peer).token;
   const show = (token) =>
-    includePlainToken ? token || "<尚未設定>" : `<請由 ${urls.setupUrl} 複製>`;
+    includePlainToken
+      ? token || tServer(loc, "snippetNotSet")
+      : tServer(loc, "snippetCopyHint", { setupUrl: urls.setupUrl });
   const label = peerName || "peer";
 
   const envSnippet = [
-    `# ${label} → Antigravity（對方呼叫本機時使用，對應本機此 Peer 的 Inbound Token）`,
+    tServer(loc, "snippetInboundComment", { label }),
     `AGY_A2A_INBOUND_TOKEN=${show(inbound)}`,
-    `# Antigravity → ${label}（本機呼叫對方時使用，對應本機此 Peer 的 Outbound Token）`,
+    tServer(loc, "snippetOutboundComment", { label }),
     `AGY_A2A_OUTBOUND_TOKEN=${show(outbound)}`,
   ].join("\n");
 
@@ -657,6 +671,7 @@ async function triggerAutoReply(task) {
     if (p && p.outboundTokenEnv) secretEnvNames.push(p.outboundTokenEnv);
   }
 
+  const loc = resolveLocale(config.locale);
   try {
     const res = await acpClient.prompt({
       contextId: contextKey,
@@ -666,6 +681,7 @@ async function triggerAutoReply(task) {
       fromPeer: task.fromPeer || "A2A",
       config: config.autoReply,
       secretEnvNames,
+      locale: loc,
     });
 
     const updated = await mutateInboxStore((store) => {
@@ -675,7 +691,7 @@ async function triggerAutoReply(task) {
       if (res.sessionId) store.contextMap[contextKey] = res.sessionId;
       Object.assign(store.tasks[idx], {
         state: "TASK_STATE_COMPLETED",
-        replyText: truncateReply(res.text || "（已完成處理，無額外文字輸出）"),
+        replyText: truncateReply(res.text || tServer(loc, "acpEmptyReply")),
         replyMessageId: `acp-${crypto.randomUUID().slice(0, 12)}`,
         autoReplied: true,
         acpSessionId: res.sessionId || null,
@@ -692,7 +708,7 @@ async function triggerAutoReply(task) {
       if (idx === -1 || store.tasks[idx].state !== "TASK_STATE_WORKING") return null;
       Object.assign(store.tasks[idx], {
         state: "TASK_STATE_FAILED",
-        replyText: `自動回覆失敗：${safeMsg}`,
+        replyText: `${tServer(loc, "acpReplyFailedPrefix")}${safeMsg}`,
         autoReplied: true,
         updatedAt: new Date().toISOString(),
       });
@@ -1018,6 +1034,8 @@ function buildSetupApiPayload() {
   return {
     configPath: CONFIG_PATH,
     schemaVersion: config.schemaVersion,
+    locale: config.locale || "auto",
+    resolvedLocale: resolveLocale(config.locale),
     defaultPeer: config.defaultPeer,
     inbound: config.inbound,
     autoReply: {
@@ -1544,6 +1562,9 @@ async function handleHttpRequest(req, res) {
 
     if (req.method === "GET" && pathname === "/setup") {
       const cspNonce = crypto.randomBytes(16).toString("base64");
+      const rawLang = urlObj.searchParams.get("lang") || "";
+      const normLang = normalizeLocale(rawLang);
+      const initialLang = normLang === "zh-TW" || normLang === "en" ? normLang : "";
       res.writeHead(200, {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
@@ -1552,7 +1573,7 @@ async function handleHttpRequest(req, res) {
         "Referrer-Policy": "no-referrer",
         "Content-Security-Policy": buildSetupCsp(cspNonce),
       });
-      res.end(renderSetupHtml(SETUP_CSRF_TOKEN, cspNonce));
+      res.end(renderSetupHtml(SETUP_CSRF_TOKEN, cspNonce, initialLang));
       return;
     }
 
@@ -1765,6 +1786,13 @@ async function handleHttpRequest(req, res) {
       const fail = (message, status = 400) => sendJson(res, status, { error: message });
 
       const config = loadConfig();
+      if (body.locale !== undefined) {
+        const nextLocale = normalizeLocale(body.locale);
+        if (!nextLocale) {
+          return fail("locale 必須為 auto / zh-TW / en");
+        }
+        config.locale = nextLocale;
+      }
       if (typeof body.agentName === "string" && body.agentName.trim().length > 0) {
         config.inbound.agentName = body.agentName.trim().slice(0, 100);
       }
@@ -1988,6 +2016,8 @@ async function handleListPeers() {
   return {
     configPath: CONFIG_PATH,
     schemaVersion: config.schemaVersion,
+    locale: config.locale || "auto",
+    resolvedLocale: resolveLocale(config.locale),
     defaultPeer: config.defaultPeer,
     inboundPort: urls.port,
     setupUrl: urls.setupUrl,
@@ -2604,6 +2634,8 @@ function buildDashboardSnapshot() {
 
   return {
     version: PLUGIN_VERSION,
+    locale: config.locale || "auto",
+    resolvedLocale: resolveLocale(config.locale),
     generatedAt: new Date().toISOString(),
     setupUrl: urls.setupUrl,
     securityWarnings: buildSecurityWarnings(config),
@@ -2646,8 +2678,13 @@ function makeAppResult(summaryText, structuredContent, isError = false) {
 
 async function handleDashboard() {
   const snapshot = buildDashboardSnapshot();
-  const summary =
-    `Antigravity A2A 看板已開啟（Port ${snapshot.server.listenPort}，${snapshot.stats.peerCount} 個 Peers，收件 ${snapshot.stats.inboundTotal} 筆 / 待處理 ${snapshot.stats.pendingInbound} 筆，已發送 ${snapshot.stats.outboundTotal} 筆）。`;
+  const summary = tServer(snapshot.resolvedLocale, "dashboardOpened", {
+    port: snapshot.server.listenPort,
+    peerCount: snapshot.stats.peerCount,
+    inboundTotal: snapshot.stats.inboundTotal,
+    pendingInbound: snapshot.stats.pendingInbound,
+    outboundTotal: snapshot.stats.outboundTotal,
+  });
   return makeAppResult(summary, snapshot);
 }
 

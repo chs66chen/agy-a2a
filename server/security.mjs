@@ -17,6 +17,7 @@ import http from "node:http";
 import https from "node:https";
 import path from "node:path";
 import crypto from "node:crypto";
+import { formatSecurityWarning } from "./i18n.mjs";
 
 // 預設來源白名單：RFC1918 私有網段、Tailscale / CGNAT（100.64.0.0/10）與 IPv6 ULA
 export const DEFAULT_ALLOWED_CIDRS = Object.freeze([
@@ -790,7 +791,7 @@ export class SlidingWindowLimiter {
 /**
  * 分析目前監聽設定與網卡位址的網路曝露風險，回傳警示清單。
  */
-export function analyzeNetworkExposure({ host, allowedCidrs = [], interfaces = {} } = {}) {
+export function analyzeNetworkExposure({ host, allowedCidrs = [], interfaces = {}, locale = "zh-TW" } = {}) {
   const warnings = [];
   const bindHost = String(host ?? "").trim().toLowerCase();
   const bindAll4 = bindHost === "" || bindHost === "0.0.0.0";
@@ -808,10 +809,12 @@ export function analyzeNetworkExposure({ host, allowedCidrs = [], interfaces = {
   }
 
   if (bindAll4 || bindAll6) {
+    const params = { host: host || "0.0.0.0" };
     warnings.push({
       level: "warn",
       code: "BIND_ALL_INTERFACES",
-      message: `目前監聽 ${host || "0.0.0.0"}（所有網路介面），建議改綁單一 VPN / 內網介面 IP`,
+      params,
+      message: formatSecurityWarning("BIND_ALL_INTERFACES", params, locale),
     });
     const publicIfaces = ifaceAddrs.filter((a) => {
       if (a.family === 6 && !bindAll6) return false;
@@ -819,20 +822,27 @@ export function analyzeNetworkExposure({ host, allowedCidrs = [], interfaces = {
       return !isPrivateNetworkIp(a.address);
     });
     if (publicIfaces.length > 0) {
+      const pubParams = {
+        interfaces: publicIfaces.map((a) => `${a.name}=${a.address}`),
+        hasAllowlist,
+      };
       warnings.push({
         level: hasAllowlist ? "warn" : "critical",
         code: "PUBLIC_INTERFACE_EXPOSED",
-        message: `偵測到公網 IP 介面（${publicIfaces.map((a) => `${a.name}=${a.address}`).join(", ")}）且目前監聽所有介面${hasAllowlist ? "；來源白名單仍會擋下非內網請求，但 Port 依然可被掃描" : "，服務可能暴露於公網"}`,
+        params: pubParams,
+        message: formatSecurityWarning("PUBLIC_INTERFACE_EXPOSED", pubParams, locale),
       });
     }
   }
 
   const bindNorm = normalizeIp(bindHost);
   if (bindNorm && !isPrivateNetworkIp(bindNorm.address)) {
+    const params = { address: bindNorm.address };
     warnings.push({
       level: "critical",
       code: "BIND_PUBLIC_ADDRESS",
-      message: `目前直接監聽公網位址 ${bindNorm.address}，嚴重違反僅限內網 / VPN 使用原則`,
+      params,
+      message: formatSecurityWarning("BIND_PUBLIC_ADDRESS", params, locale),
     });
   }
 
@@ -840,7 +850,8 @@ export function analyzeNetworkExposure({ host, allowedCidrs = [], interfaces = {
     warnings.push({
       level: "critical",
       code: "NO_SOURCE_ALLOWLIST",
-      message: "未設定來源 IP 白名單（inbound.allowedCidrs），非本機連線將被 Fail-Closed 拒絕",
+      params: {},
+      message: formatSecurityWarning("NO_SOURCE_ALLOWLIST", {}, locale),
     });
   } else {
     const broad = allowedCidrs.filter((c) => {
@@ -852,10 +863,12 @@ export function analyzeNetworkExposure({ host, allowedCidrs = [], interfaces = {
       }
     });
     if (broad.length > 0) {
+      const params = { cidrs: broad };
       warnings.push({
         level: "critical",
         code: "ALLOWLIST_INCLUDES_PUBLIC",
-        message: `來源白名單包含非內網或範圍過大的網段：${broad.join(", ")}`,
+        params,
+        message: formatSecurityWarning("ALLOWLIST_INCLUDES_PUBLIC", params, locale),
       });
     }
   }

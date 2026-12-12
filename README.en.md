@@ -1,4 +1,4 @@
-# AGY A2A — Bidirectional Multi-Agent A2A Plugin for Antigravity (v1.6.0)
+# AGY A2A — Bidirectional Multi-Agent A2A Plugin for Antigravity (v1.7.0)
 
 **Language / 語言**: [繁體中文](README.md) | English
 
@@ -29,6 +29,7 @@ It includes a built-in **auxiliary sidebar live dashboard (MCP App)**, an **Inbo
 - **Auxiliary Sidebar Live Dashboard (MCP App)**: Mountable in the right auxiliary sidebar and left primary sidebar to monitor local node & ACP status, ping peers for latency, browse the bidirectional message timeline (📥 inbound / 📤 outbound), send inline replies, and dispatch new messages.
 - **Persistent `agy acp` Auto-Reply (Enabled by Default)**: Reuses a resident `agy acp` stdio subprocess to answer incoming messages without cold starts, automatically preserving multi-turn conversations via `contextId → sessionId` mapping.
 - **Local Web Setup Console (`/setup`)**: Strictly restricted to loopback (`127.0.0.1` / `::1`) access. Manage peers, generate 256-bit tokens, test connectivity, tune port and ACP settings, and copy peer config snippets without editing JSON by hand.
+- **Bilingual UI & Auto-Reply (`zh-TW` / `en`)**: Instant language switching in the local Web Setup Console (`/setup` header toggle or `?lang=en|zh-TW`), the auxiliary sidebar dashboard (`中 / EN` button with host locale auto-detection), and `agy acp` auto-reply prompts, persisted via `locale` (`auto` / `zh-TW` / `en`) in `peers.json`.
 - **Clean Lifecycle Management**: Bound to the Antigravity MCP server lifecycle — automatically starts port `9999` with Antigravity and cleanly stops the `agy acp` child process and releases the port on exit.
 
 ---
@@ -53,12 +54,13 @@ agy-a2a/
 │       └── SKILL.md          # Agent skill guide
 ├── server/
 │   ├── a2a_mcp_server.mjs    # Zero-dependency bidirectional MCP + Inbound HTTP server
+│   ├── i18n.mjs              # Shared i18n module (zh-TW / en, security warning formatting)
 │   ├── security.mjs          # Shared security module (CIDR, SSRF, arg validation, atomic writes, rate limiting)
 │   ├── migrate.mjs           # Config & inbox upgrade program (automatic / CLI)
 │   ├── acp_client.mjs        # Persistent agy acp stdio client
 │   ├── setup_ui.mjs          # Local Web Setup Console HTML generator
 │   ├── dashboard.html        # Bundled self-contained MCP App dashboard
-│   └── test_a2a_mcp.mjs      # 42-case end-to-end, security & migration test suite
+│   └── test_a2a_mcp.mjs      # 44-case end-to-end, security, migration & i18n test suite
 └── app/                      # MCP App dashboard source & build script
     ├── package.json
     ├── build.mjs

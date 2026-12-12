@@ -1,4 +1,4 @@
-# AGY A2A — Antigravity 雙向多代理外掛（v1.6.0）
+# AGY A2A — Antigravity 雙向多代理外掛（v1.7.0）
 
 **語言 / Language**: 繁體中文 | [English](README.en.md)
 
@@ -29,6 +29,7 @@
 - **輔助側邊欄即時看板（MCP App）**：可掛載於右側輔助側邊欄與左側主側邊欄，即時檢視本機節點與 ACP 狀態、檢測各 Peer 延遲、瀏覽雙向溝通時間軸（📥 傳入 / 📤 送出）、內嵌快速回覆與主動發訊。
 - **`agy acp` 常駐自動即時回覆（預設啟用）**：透過常駐複用 `agy acp` stdio 子程序處理傳入訊息（免每次冷啟動），支援依 `contextId` 自動延續多輪對話。
 - **本機 Web 管理控制台（`/setup`）**：嚴格限制僅供本機 loopback（`127.0.0.1` / `::1`）存取，免編輯 JSON 即可可視化管理所有 Peer、產生 256-bit Token、一鍵測試連線、調整 Port 與 ACP 參數，並即時複製對端設定範本。
+- **雙語多語系支援（繁體中文 `zh-TW` / 英文 `en`）**：本機 Web 管理控制台（`/setup` 頂部切換鈕與 `?lang=en|zh-TW`）、輔助側邊欄看板（`中 / EN` 切換鈕與 Host 語系自動偵測）與 `agy acp` 自動回覆語系皆支援即時切換，並可於 `peers.json` 的 `locale`（`auto` / `zh-TW` / `en`）統一設定。
 - **零殘留生命週期**：綁定 Antigravity MCP 生命週期，開啟時自動啟動 Port `9999`，關閉時自動終止 `agy acp` 子程序並釋放 Port。
 
 ---
@@ -53,12 +54,13 @@ agy-a2a/
 │       └── SKILL.md          # Agent 操作指南技能檔
 ├── server/
 │   ├── a2a_mcp_server.mjs    # 零依賴雙向 MCP + Inbound HTTP Server 主程式
+│   ├── i18n.mjs              # 共用多語系模組（繁體中文 / 英文、安全警示格式化）
 │   ├── security.mjs          # 共用安全模組（CIDR、SSRF、參數驗證、原子寫入、速率限制）
 │   ├── migrate.mjs           # 設定與收件匣升級程式（自動 / CLI）
 │   ├── acp_client.mjs        # 常駐 agy acp stdio Client
 │   ├── setup_ui.mjs          # 本機 Web 管理控制台 HTML 產生器
 │   ├── dashboard.html        # 打包後的自包含 MCP App 看板頁面
-│   └── test_a2a_mcp.mjs      # 42 項端到端、安全防護與遷移測試套件
+│   └── test_a2a_mcp.mjs      # 44 項端到端、安全防護、遷移與多語系測試套件
 └── app/                      # MCP App 看板前端原始碼與打包工具
     ├── package.json
     ├── build.mjs

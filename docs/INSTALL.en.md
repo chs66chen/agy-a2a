@@ -2,7 +2,7 @@
 
 **Language / 語言**: [繁體中文](INSTALL.md) | English | [Back to README](../README.en.md)
 
-This guide covers installing, upgrading, configuring, verifying, and connecting **AGY A2A** (Bidirectional Multi-Agent A2A Plugin for Antigravity, v1.6.0) on **Windows**, **macOS**, and **Linux**.
+This guide covers installing, upgrading, configuring, verifying, and connecting **AGY A2A** (Bidirectional Multi-Agent A2A Plugin for Antigravity, v1.7.0) on **Windows**, **macOS**, and **Linux**.
 
 > [!CAUTION]
 > **CRITICAL WARNING: MUST BE USED ONLY INSIDE A TRUSTED PRIVATE LAN OR ENCRYPTED VPN!**

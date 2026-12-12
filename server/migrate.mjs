@@ -28,6 +28,7 @@ import {
   atomicWriteFileSync,
   withFileLockSync,
 } from "./security.mjs";
+import { normalizeLocale } from "./i18n.mjs";
 
 export const CONFIG_SCHEMA_VERSION = 2;
 export const INBOX_SCHEMA_VERSION = 2;
@@ -113,6 +114,7 @@ export function normalizeConfigV2(input) {
 
   return {
     schemaVersion: CONFIG_SCHEMA_VERSION,
+    locale: normalizeLocale(raw.locale) || "auto",
     defaultPeer: defaultPeer && peers[defaultPeer] ? defaultPeer : Object.keys(peers)[0] || defaultPeer || "",
     inbound: {
       enabled: inb.enabled !== false,
