@@ -1,5 +1,7 @@
 # AGY A2A 詳細安裝與設定說明
 
+**語言 / Language**: 繁體中文 | [English](INSTALL.en.md) | [返回 README](../README.md)
+
 本文件說明如何在 **Windows**、**macOS** 與 **Linux** 上安裝、設定、驗證並串接 **AGY A2A**（Antigravity 雙向多代理外掛 v1.4.0）。
 
 > [!WARNING]
