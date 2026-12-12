@@ -29,7 +29,7 @@ const SERVER_SCRIPT = path.join(__dirname, "a2a_mcp_server.mjs");
 
 const INITIAL_TOKEN = "test_shared_token_9876543210_abcdef";
 
-const TOTAL_TESTS = 66;
+const TOTAL_TESTS = 69;
 let passCount = 0;
 function pass(label) {
   passCount++;
@@ -350,7 +350,7 @@ async function main() {
       clientInfo: { name: "test-client", version: "0.0.1" },
     });
     assert.equal(initResp.result.serverInfo.name, "antigravity-a2a");
-    assert.equal(initResp.result.serverInfo.version, "1.9.0");
+    assert.equal(initResp.result.serverInfo.version, "1.9.1");
     assert.ok(initResp.result.capabilities.resources, "initialize 必須宣告 resources capability");
     assert.deepEqual((await client.send("ping", {})).result, {});
     pass("initialize 與 ping");
@@ -885,7 +885,7 @@ rl.on("line", (line) => {
       const dashCallResp = await acpClient.send("tools/call", { name: "a2a_dashboard", arguments: {} });
       const dashSc = dashCallResp.result.structuredContent;
       assert.ok(dashSc, "a2a_dashboard 必須回傳 structuredContent");
-      assert.equal(dashSc.version, "1.9.0");
+      assert.equal(dashSc.version, "1.9.1");
       assert.ok(Array.isArray(dashSc.messages) && dashSc.messages.length >= 2);
       assert.equal(JSON.stringify(dashSc).includes(ACP_TOKEN), false, "看板快照絕不可包含 Token 明文");
 
@@ -1344,7 +1344,7 @@ rl.on("line", (line) => {
       assert.equal(gamma1.status, 200);
       const gamma2 = await sendInbound(GAMMA_IN, "gamma 2");
       assert.equal(gamma2.status, 429);
-      assert.ok((await gamma2.json()).error.message.includes("頻率"));
+      assert.ok(/rate limit/i.test((await gamma2.json()).error.message));
       const alpha2 = await sendInbound(ALPHA_IN, "alpha 2");
       assert.equal(alpha2.status, 200, "待處理 2 筆時仍可再收 1 筆");
       const alpha3 = await sendInbound(ALPHA_IN, "alpha 3");
@@ -2433,7 +2433,7 @@ rl.on("line", (line) => {
           peers: { p1: { url: "http://10.0.0.2:9900", inboundToken: "agy_a2a_n8_token_1234567890" } },
         })
       );
-      const n8Client = createMcpClient(n8Cfg, n8Inbox, n8Port);
+      const n8Client = createMcpClient(n8Cfg, n8Inbox, n8Port, { AGY_A2A_AUTH_RATE_LIMIT: "3" });
       try {
         await waitForHealth(n8Port);
         // 等待啟動期孤兒清理完成，再寫入 12 分鐘前任務測試執行期 TTL（N11）
@@ -2474,29 +2474,15 @@ rl.on("line", (line) => {
         }).then((r) => r.json());
         assert.equal(manualCheck.result?.status?.state, "TASK_STATE_WORKING", "N11 人工模式至少保留 3600s TTL");
 
-        // N8：連續 20 次錯誤金鑰觸發 429，但合法金鑰仍可解鎖
-        for (let i = 0; i < 20; i++) {
-          await fetch(`http://127.0.0.1:${n8Port}/api/setup-unlock`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ key: "wrong-key-value-12345" }),
-          });
-        }
-        const wrong429 = await fetch(`http://127.0.0.1:${n8Port}/api/setup-unlock`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ key: "wrong-key-value-12345" }),
-        });
-        assert.equal(wrong429.status, 429);
         const realKey = readSetupKey(n8Cfg);
-        const okUnlock = await fetch(`http://127.0.0.1:${n8Port}/api/setup-unlock`, {
+        // N16：先測試門檻前合法金鑰可解鎖，再測超過門檻後立即回 429（不進行金鑰比對）
+        const okBefore = await fetch(`http://127.0.0.1:${n8Port}/api/setup-unlock`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ key: realKey }),
         });
-        assert.equal(okUnlock.status, 200, "N8 合法金鑰不得被遠端錯誤嘗試鎖死");
-
-        const cookie = (okUnlock.headers.get("set-cookie") || "").split(";")[0];
+        assert.equal(okBefore.status, 200, "門檻前合法金鑰應可正常解鎖");
+        const cookie = (okBefore.headers.get("set-cookie") || "").split(";")[0];
         const setupHtml = await (await fetch(`http://127.0.0.1:${n8Port}/setup`, { headers: { Cookie: cookie } })).text();
         const csrf = /const SETUP_CSRF_TOKEN = "([a-f0-9]+)"/.exec(setupHtml)?.[1];
         const saveMaxConn = await fetch(`http://127.0.0.1:${n8Port}/api/setup`, {
@@ -2507,11 +2493,32 @@ rl.on("line", (line) => {
         assert.equal(saveMaxConn.status, 200);
         const savedN8 = JSON.parse(fs.readFileSync(n8Cfg, "utf8"));
         assert.equal(savedN8.inbound.maxConnsPerIp, 16);
+
+        for (let i = 0; i < 3; i++) {
+          const w = await fetch(`http://127.0.0.1:${n8Port}/api/setup-unlock`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ key: "wrong-key-value-12345" }),
+          });
+          assert.equal(w.status, 401);
+        }
+        const wrong429 = await fetch(`http://127.0.0.1:${n8Port}/api/setup-unlock`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ key: "wrong-key-value-12345" }),
+        });
+        assert.equal(wrong429.status, 429);
+        const real429 = await fetch(`http://127.0.0.1:${n8Port}/api/setup-unlock`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ key: realKey }),
+        });
+        assert.equal(real429.status, 429, "N16 達限流門檻後必須先回 429，不比對金鑰");
       } finally {
         await n8Client.closeStdinAndWaitExit(2000).catch(() => n8Client.close());
         fs.rmSync(n8Dir, { recursive: true, force: true });
       }
-      pass("N6 / N8 / N11 解鎖不封鎖合法金鑰、maxConnsPerIp 設定與人工模式 TTL");
+      pass("N6 / N11 / N16 解鎖限流置於比對前、maxConnsPerIp 設定與人工模式 TTL");
 
       // 63. M10 discover 錯誤不回傳遠端本文 + H2 auto 模式警示 + N7 每 Peer 私有工作區
       const m10Srv = http.createServer((req, res) => {
@@ -2719,6 +2726,190 @@ rl.on("line", (line) => {
         fs.rmSync(t66Dir, { recursive: true, force: true });
       }
       pass("M12 真實假 ACP 子程序逾時與取消任務不崩潰");
+
+      // 67. N14：執行中 inbox.json 與 peers.json 損毀時不發生 5 秒鎖死（即時備份重建並回 200）
+      const n14Dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-a2a-n14-"));
+      const n14Cfg = path.join(n14Dir, "peers.json");
+      const n14Inbox = path.join(n14Dir, "inbox.json");
+      const n14Port = await findFreePort();
+      fs.writeFileSync(
+        n14Cfg,
+        JSON.stringify({
+          schemaVersion: 2,
+          inbound: { host: "127.0.0.1", port: n14Port, allowedCidrs: ["10.0.0.0/8"], blockingWaitMs: 0 },
+          autoReply: { enabled: false, mode: "plan" },
+          peers: { p1: { url: "http://10.0.0.2:9900", inboundToken: "agy_a2a_n14_tok_1234567890" } },
+        })
+      );
+      const n14Client = createMcpClient(n14Cfg, n14Inbox, n14Port);
+      try {
+        await waitForHealth(n14Port);
+        await new Promise((r) => setTimeout(r, 80));
+        // 執行中截斷損毀 inbox.json
+        fs.writeFileSync(n14Inbox, "{broken_inbox_json");
+        const t0 = Date.now();
+        const sendAfterCorrupt = await fetch(`http://127.0.0.1:${n14Port}/a2a/v1`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer agy_a2a_n14_tok_1234567890" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: "n14-1",
+            method: "SendMessage",
+            params: { message: { role: "ROLE_USER", parts: [{ text: "recover inbox" }] }, configuration: { returnImmediately: true } },
+          }),
+        });
+        const elapsedMs = Date.now() - t0;
+        assert.equal(sendAfterCorrupt.status, 200, "N14 損毀 inbox.json 後 SendMessage 必須回 200");
+        assert.ok(elapsedMs < 1500, `N14 不得發生 5 秒鎖死（實際耗時 ${elapsedMs}ms）`);
+        const inboxCorruptSnaps = fs.readdirSync(n14Dir).filter((f) => f.startsWith("inbox.json.corrupt-"));
+        assert.ok(inboxCorruptSnaps.length >= 1, "N14 應產生 inbox.json.corrupt-* 備份快照");
+
+        // 執行中損毀 peers.json，呼叫 a2a_generate_token 不得發生 5 秒鎖逾時
+        fs.writeFileSync(n14Cfg, "{broken_peers_json");
+        const tp0 = Date.now();
+        const genResp = await n14Client.send("tools/call", { name: "a2a_generate_token", arguments: { peer: "p1" } });
+        const genElapsedMs = Date.now() - tp0;
+        assert.ok(genElapsedMs < 1500, `N14 peers.json 損毀不應鎖死 5 秒（實際耗時 ${genElapsedMs}ms）`);
+        assert.equal(JSON.stringify(genResp).includes("取得檔案鎖逾時"), false, "N14 不得出現取得檔案鎖逾時");
+      } finally {
+        await n14Client.closeStdinAndWaitExit(2000).catch(() => n14Client.close());
+        fs.rmSync(n14Dir, { recursive: true, force: true });
+      }
+      pass("N14 / N18 執行中 inbox.json 與 peers.json 損毀即時備份重建（無 5 秒鎖死）");
+
+      // 68. N15：位元組洪泛公平配額（peerB 大訊息觸發 4 MB/上限裁減時，不擠掉 peerA 已完成任務）
+      const n15Dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-a2a-n15-"));
+      const n15Cfg = path.join(n15Dir, "peers.json");
+      const n15Inbox = path.join(n15Dir, "inbox.json");
+      const n15Port = await findFreePort();
+      const bigBody = "B".repeat(20 * 1024);
+      const n15Seed = [
+        {
+          id: "peer-a-small-keep",
+          contextId: "ctx-a",
+          fromPeer: "peerA",
+          state: "TASK_STATE_COMPLETED",
+          text: "important small",
+          replyText: "kept",
+          createdAt: new Date(Date.now() - 20000).toISOString(),
+          updatedAt: new Date(Date.now() - 20000).toISOString(),
+        },
+      ];
+      for (let i = 0; i < 8; i++) {
+        n15Seed.push({
+          id: `peer-b-big-${i}`,
+          contextId: `ctx-b-${i}`,
+          fromPeer: "peerB",
+          state: "TASK_STATE_COMPLETED",
+          text: bigBody,
+          replyText: "ok",
+          createdAt: new Date(Date.now() - 5000 + i).toISOString(),
+          updatedAt: new Date(Date.now() - 5000 + i).toISOString(),
+        });
+      }
+      fs.writeFileSync(n15Inbox, JSON.stringify({ schemaVersion: 2, tasks: n15Seed, outbound: [], contextMap: {} }));
+      fs.writeFileSync(
+        n15Cfg,
+        JSON.stringify({
+          schemaVersion: 2,
+          inbound: { host: "127.0.0.1", port: n15Port, allowedCidrs: ["10.0.0.0/8"], blockingWaitMs: 0 },
+          autoReply: { enabled: false, mode: "plan" },
+          peers: {
+            peerA: { url: "http://10.0.0.2:9900", inboundToken: "agy_a2a_n15_a_token_1234567890" },
+            peerB: { url: "http://10.0.0.3:9900", inboundToken: "agy_a2a_n15_b_token_1234567890" },
+          },
+        })
+      );
+      // 筆數上限設 200（未觸發筆數），位元組上限設 128 KB（觸發位元組裁減）
+      const n15Client = createMcpClient(n15Cfg, n15Inbox, n15Port, {
+        AGY_A2A_MAX_INBOX_TASKS: "200",
+        AGY_A2A_MAX_INBOX_BYTES: String(128 * 1024),
+      });
+      try {
+        await waitForHealth(n15Port);
+        await fetch(`http://127.0.0.1:${n15Port}/a2a/v1`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer agy_a2a_n15_b_token_1234567890" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: "n15-send",
+            method: "SendMessage",
+            params: { message: { role: "ROLE_USER", parts: [{ text: bigBody }] }, configuration: { returnImmediately: true } },
+          }),
+        });
+        const checkSmallA = await fetch(`http://127.0.0.1:${n15Port}/a2a/v1`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer agy_a2a_n15_a_token_1234567890" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: "n15-get-a", method: "GetTask", params: { id: "peer-a-small-keep" } }),
+        }).then((r) => r.json());
+        assert.equal(checkSmallA.result?.id, "peer-a-small-keep", "N15 位元組洪泛裁減不得擠掉 peerA 已完成任務");
+      } finally {
+        await n15Client.closeStdinAndWaitExit(2000).catch(() => n15Client.close());
+        fs.rmSync(n15Dir, { recursive: true, force: true });
+      }
+      pass("N15 位元組洪泛每 Peer 公平配額（不擠掉其他 Peer 已完成結果）");
+
+      // 69. N13 / N17 / N19：預設工作區不在設定目錄內、Peer 雜湊防撞名、L5 拒絕通知、L11 全部遠端錯誤為英文
+      const n13Dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-a2a-n13-"));
+      const n13Forbidden = new AgyAcpClient({
+        workspaceRoot: path.join(n13Dir, ".acp-workspaces"),
+        forbiddenAncestors: [n13Dir],
+      });
+      assert.throws(() => n13Forbidden._resolveWorkspace({}, "p1"), /不可位於設定目錄內/, "N13 應拒絕工作區位於設定目錄內");
+      const n17Client = new AgyAcpClient({ workspaceRoot: path.join(n13Dir, "ws-outside") });
+      const wsSpace = n17Client._resolveWorkspace({}, "a b");
+      const wsUnder = n17Client._resolveWorkspace({}, "a_b");
+      assert.notEqual(wsSpace, wsUnder, "N17 'a b' 與 'a_b' 必須對應不同工作區目錄");
+
+      const n19Cfg = path.join(n13Dir, "peers.json");
+      const n19Inbox = path.join(n13Dir, "inbox.json");
+      const n19Port = await findFreePort();
+      fs.writeFileSync(
+        n19Cfg,
+        JSON.stringify({
+          schemaVersion: 2,
+          inbound: { host: "127.0.0.1", port: n19Port, allowedCidrs: ["10.0.0.0/8"], maxMessageChars: 10 },
+          autoReply: { enabled: false, mode: "plan" },
+          peers: { p1: { url: "http://10.0.0.2:9900", inboundToken: "agy_a2a_n19_tok_1234567890", rateLimitPerMin: 50 } },
+        })
+      );
+      const n19Client = createMcpClient(n19Cfg, n19Inbox, n19Port);
+      try {
+        await waitForHealth(n19Port);
+        const notifResp = await fetch(`http://127.0.0.1:${n19Port}/a2a/v1`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer agy_a2a_n19_tok_1234567890" },
+          body: JSON.stringify({ jsonrpc: "2.0", method: "GetTask", params: { id: "x" } }),
+        });
+        assert.equal(notifResp.status, 400, "L5 缺少 id 的通知請求必須回 400");
+        assert.equal((await notifResp.json()).error?.code, -32600);
+
+        const hasZh = (s) => /[\u4e00-\u9fff]/.test(String(s || ""));
+        const emptyTextErr = await fetch(`http://127.0.0.1:${n19Port}/a2a/v1`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer agy_a2a_n19_tok_1234567890" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: "e1", method: "SendMessage", params: { message: { role: "ROLE_USER", parts: [{ text: "   " }] } } }),
+        }).then((r) => r.json());
+        assert.equal(hasZh(emptyTextErr.error?.message), false, "L11 空文字錯誤應為英文");
+
+        const tooLongErr = await fetch(`http://127.0.0.1:${n19Port}/a2a/v1`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer agy_a2a_n19_tok_1234567890" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: "e2", method: "SendMessage", params: { message: { role: "ROLE_USER", parts: [{ text: "123456789012345" }] } } }),
+        }).then((r) => r.json());
+        assert.equal(hasZh(tooLongErr.error?.message), false, "L11 超長訊息錯誤應為英文");
+
+        const badIdErr = await fetch(`http://127.0.0.1:${n19Port}/a2a/v1`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer agy_a2a_n19_tok_1234567890" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: "e3", method: "SendMessage", params: { message: { taskId: "bad id!!", role: "ROLE_USER", parts: [{ text: "ok" }] } } }),
+        }).then((r) => r.json());
+        assert.equal(hasZh(badIdErr.error?.message), false, "L11 taskId 格式錯誤應為英文");
+      } finally {
+        await n19Client.closeStdinAndWaitExit(2000).catch(() => n19Client.close());
+        fs.rmSync(n13Dir, { recursive: true, force: true });
+      }
+      pass("N13 / N17 / N19 工作區隔離防撞名、拒絕通知與遠端錯誤全英文");
     } finally {
       await r3Client.closeStdinAndWaitExit(2000).catch(() => r3Client.close());
       fs.rmSync(r3Dir, { recursive: true, force: true });

@@ -62,7 +62,7 @@ agy-a2a/
 │   ├── acp_client.mjs        # Persistent agy acp stdio client
 │   ├── setup_ui.mjs          # Local Web Setup Console HTML generator
 │   ├── dashboard.html        # Bundled self-contained MCP App dashboard
-│   └── test_a2a_mcp.mjs      # 66-case end-to-end, security, migration & i18n test suite
+│   └── test_a2a_mcp.mjs      # 69-case end-to-end, security, migration & i18n test suite
 └── app/                      # MCP App dashboard source & build script
     ├── package.json
     ├── build.mjs
@@ -210,7 +210,7 @@ Default bind address: `0.0.0.0:9999` (configurable via `inbound.host` / `inbound
 
 ## Testing & Rebuilding the Dashboard
 
-### Run End-to-End, Security & Migration Tests (66 Cases)
+### Run End-to-End, Security & Migration Tests (69 Cases)
 
 ```bash
 node server/test_a2a_mcp.mjs

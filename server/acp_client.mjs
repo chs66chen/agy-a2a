@@ -107,7 +107,12 @@ export class AgyAcpClient {
     this.workspaceRoot =
       typeof options.workspaceRoot === "string" && options.workspaceRoot.trim()
         ? options.workspaceRoot.trim()
-        : path.join(os.homedir(), ".agy-a2a-workspaces");
+        : path.join(os.homedir(), ".agy-a2a", "workspaces");
+    this.forbiddenAncestors = Array.isArray(options.forbiddenAncestors)
+      ? options.forbiddenAncestors
+          .filter((d) => typeof d === "string" && d.trim())
+          .map((d) => path.resolve(d.trim()))
+      : [];
     this.child = null;
     this.childEpoch = 0;
     this.rl = null;
@@ -256,18 +261,29 @@ export class AgyAcpClient {
   }
 
   /**
-   * 解析 ACP 子程序工作區：未設定或目錄不存在時使用每使用者私有目錄（並依 Peer 隔離），絕不使用共用的 /tmp 或伺服器目錄。
+   * 解析 ACP 子程序工作區：未設定或目錄不存在時使用每使用者私有目錄（並依 Peer 雜湊隔離），
+   * 且絕不位於設定目錄內（避免以 ../../peers.json 讀取憑證）或共用的 /tmp。
    */
   _resolveWorkspace(cfg, fromPeer = "") {
     if (cfg && typeof cfg.workspace === "string" && cfg.workspace.trim() && fs.existsSync(cfg.workspace)) {
       return cfg.workspace.trim();
     }
-    const root = this._ensurePrivateDir(this.workspaceRoot);
+    const resolvedRoot = path.resolve(this.workspaceRoot);
+    for (const anc of this.forbiddenAncestors) {
+      const rel = path.relative(anc, resolvedRoot);
+      if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) {
+        throw new Error(`基於安全考量，預設工作區不可位於設定目錄內：${resolvedRoot}`);
+      }
+    }
+    const root = this._ensurePrivateDir(resolvedRoot);
     if (!fromPeer) {
       return root;
     }
-    const safePeer = String(fromPeer).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48) || "default";
-    return this._ensurePrivateDir(path.join(root, safePeer));
+    // N17：加上 SHA-256 前 8 碼雜湊，避免 "a b" 與 "a_b" 等名稱碰撞共用同一工作區
+    const rawPeer = String(fromPeer);
+    const slug = rawPeer.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 39) || "default";
+    const hash = crypto.createHash("sha256").update(rawPeer, "utf8").digest("hex").slice(0, 8);
+    return this._ensurePrivateDir(path.join(root, `${slug}-${hash}`));
   }
 
   /**

@@ -37,6 +37,7 @@ import {
   sleepSync,
   withFileLock,
   withFileLockSync,
+  isFileLockHeldInProcess,
   SlidingWindowLimiter,
   analyzeNetworkExposure,
   validatePrivateAllowlistCidrs,
@@ -55,7 +56,7 @@ const IS_DAEMON = process.argv.includes("--daemon");
 // ACP 子程序模式：由常駐 agy acp 載入時不啟動 Inbound、不執行遷移，且不提供任何 MCP 工具
 const IS_ACP_CHILD =
   process.env.OPENCLAW_A2A_INBOUND_DISABLED === "1" || process.env.AGY_A2A_ACP_CHILD === "1";
-const PLUGIN_VERSION = "1.9.0";
+const PLUGIN_VERSION = "1.9.1";
 
 // 設定檔與收件匣檔案路徑（可由環境變數覆寫，方便測試與多環境部署）
 const CONFIG_PATH = process.env.OPENCLAW_A2A_CONFIG
@@ -182,14 +183,15 @@ let inboxCache = { key: "", store: null };
 
 // 追蹤各來源 IP 的 401 / 403 認證失敗紀錄、管理控制台解鎖失敗紀錄與各 Peer 的請求頻率
 const authFailureLimiter = new SlidingWindowLimiter(AUTH_RATE_WINDOW_MS, 1000);
-const setupUnlockLimiter = new SlidingWindowLimiter(AUTH_RATE_WINDOW_MS, 32);
+const setupUnlockLimiter = new SlidingWindowLimiter(30 * 1000, 32);
 const peerRequestLimiter = new SlidingWindowLimiter(60 * 1000, 1000);
 // 追蹤背景自動回覆執行中的任務 ID，避免追問同時觸發兩輪自動回覆造成競態
 const activeAutoReplyTasks = new Set();
 
-// 常駐 ACP Client 實例（供自動即時回覆使用；預設工作區置於設定目錄下 0o700 私有資料夾）
+// 常駐 ACP Client 實例（N13：預設工作區置於使用者私有 ~/.agy-a2a/workspaces，且禁止位於設定目錄內）
 const acpClient = new AgyAcpClient({
-  workspaceRoot: path.join(path.dirname(CONFIG_PATH), ".acp-workspaces"),
+  workspaceRoot: path.join(os.homedir(), ".agy-a2a", "workspaces"),
+  forbiddenAncestors: [path.dirname(CONFIG_PATH)],
 });
 
 // 本機 Inbound Server 執行狀態
@@ -599,7 +601,7 @@ function repairCorruptConfigFile(rawText, reason) {
  * 讀取並正規化原始 peers.json（不套用環境變數覆寫與預設執行檔路徑，供安全寫回使用）。
  * 遇到 JSON 損毀或非物件結構時，自動備份並重建預設設定，避免程序崩潰。
  */
-function loadRawConfig({ throwOnIoError = false } = {}) {
+function loadRawConfig({ throwOnIoError = false, lockHeld = false } = {}) {
   let raw;
   try {
     raw = fs.readFileSync(CONFIG_PATH, "utf8");
@@ -631,24 +633,36 @@ function loadRawConfig({ throwOnIoError = false } = {}) {
       return migrateConfigObject({}).config;
     }
     const reason = err instanceof TypeError ? "InvalidRootType" : err instanceof Error ? err.name : "SyntaxError";
-    // N5：在跨程序檔案鎖內等待 25ms 後重讀一次，避免外部編輯器存檔瞬間觸發誤判備份重建
-    return withFileLockSync(CONFIG_PATH, () => {
-      sleepSync(25);
-      let retryRaw = raw;
-      try {
-        retryRaw = fs.readFileSync(CONFIG_PATH, "utf8");
-        if (!retryRaw.trim()) return migrateConfigObject({}).config;
-        const retryParsed = JSON.parse(retryRaw);
-        if (retryParsed && typeof retryParsed === "object" && !Array.isArray(retryParsed)) {
-          return migrateConfigObject(retryParsed).config;
-        }
-      } catch (retryErr) {
-        if (retryErr && retryErr.code === "ENOENT") {
-          return migrateConfigObject({}).config;
-        }
-      }
-      return repairCorruptConfigFile(retryRaw, reason);
-    });
+    // N14：若本程序已持有非同步檔案鎖，直接備份重建，絕不再呼叫同步鎖造成 5 秒死鎖
+    if (lockHeld || isFileLockHeldInProcess(CONFIG_PATH)) {
+      return repairCorruptConfigFile(raw, reason);
+    }
+    // N5：在跨程序短逾時檔案鎖內等待 15ms 後重讀一次，避免外部編輯器存檔瞬間觸發誤判備份重建
+    try {
+      return withFileLockSync(
+        CONFIG_PATH,
+        () => {
+          sleepSync(15);
+          let retryRaw = raw;
+          try {
+            retryRaw = fs.readFileSync(CONFIG_PATH, "utf8");
+            if (!retryRaw.trim()) return migrateConfigObject({}).config;
+            const retryParsed = JSON.parse(retryRaw);
+            if (retryParsed && typeof retryParsed === "object" && !Array.isArray(retryParsed)) {
+              return migrateConfigObject(retryParsed).config;
+            }
+          } catch (retryErr) {
+            if (retryErr && retryErr.code === "ENOENT") {
+              return migrateConfigObject({}).config;
+            }
+          }
+          return repairCorruptConfigFile(retryRaw, reason);
+        },
+        { timeoutMs: 250 }
+      );
+    } catch {
+      return migrateConfigObject({}).config;
+    }
   }
 
   return migrateConfigObject(parsed).config;
@@ -716,7 +730,7 @@ function getLimit(config, key, envName) {
 async function mutateConfig(mutator) {
   let result;
   await withFileLock(CONFIG_PATH, async () => {
-    const rawConfig = loadRawConfig({ throwOnIoError: true });
+    const rawConfig = loadRawConfig({ throwOnIoError: true, lockHeld: true });
     result = await mutator(rawConfig);
     if (result === false) return;
     const payload = { ...rawConfig, schemaVersion: 2 };
@@ -805,7 +819,22 @@ function buildOpenClawSnippets(config, includePlainToken = false) {
 /**
  * 讀取持久化收件匣 inbox.json（自動相容舊版 schema；檔案損毀時先備份再重建）。
  */
-function loadInboxStore({ bypassCache = false, throwOnIoError = false } = {}) {
+function repairCorruptInboxFile(rawText) {
+  const backupPath = `${INBOX_PATH}.corrupt-${Date.now()}-${crypto.randomBytes(2).toString("hex")}`;
+  try {
+    atomicWriteFileSync(backupPath, rawText, { mode: 0o600 });
+    atomicWriteFileSync(
+      INBOX_PATH,
+      `${JSON.stringify({ schemaVersion: 2, tasks: [], outbound: [], contextMap: {} })}\n`,
+      { mode: 0o600 }
+    );
+    inboxCache = { key: "", store: null };
+    process.stderr.write(`[agy-a2a] 偵測到 inbox.json 損毀，已備份至 ${path.basename(backupPath)} 並重建\n`);
+  } catch {}
+  return { tasks: [], outbound: [], contextMap: {} };
+}
+
+function loadInboxStore({ bypassCache = false, throwOnIoError = false, lockHeld = false } = {}) {
   let statKey = "missing";
   if (!bypassCache) {
     try {
@@ -850,38 +879,41 @@ function loadInboxStore({ bypassCache = false, throwOnIoError = false } = {}) {
   } catch (err) {
     if (err && err.code === "ENOENT") return { tasks: [], outbound: [], contextMap: {} };
     if ((err instanceof SyntaxError || err instanceof TypeError) && !IS_ACP_CHILD) {
-      return withFileLockSync(INBOX_PATH, () => {
-        sleepSync(25);
-        let retryRaw = "";
-        try {
-          retryRaw = fs.readFileSync(INBOX_PATH, "utf8");
-          const retryParsed = retryRaw.trim() ? JSON.parse(retryRaw) : {};
-          if (retryParsed && typeof retryParsed === "object" && !Array.isArray(retryParsed)) {
-            const { inbox } = migrateInboxObject(retryParsed);
-            return {
-              tasks: inbox.tasks,
-              outbound: inbox.outbound,
-              contextMap: { ...inbox.contextMap },
-            };
-          }
-        } catch (retryErr) {
-          if (retryErr && retryErr.code === "ENOENT") {
-            return { tasks: [], outbound: [], contextMap: {} };
-          }
-        }
-        const backupPath = `${INBOX_PATH}.corrupt-${Date.now()}-${crypto.randomBytes(2).toString("hex")}`;
-        try {
-          atomicWriteFileSync(backupPath, retryRaw, { mode: 0o600 });
-          atomicWriteFileSync(
-            INBOX_PATH,
-            `${JSON.stringify({ schemaVersion: 2, tasks: [], outbound: [], contextMap: {} })}\n`,
-            { mode: 0o600 }
-          );
-          inboxCache = { key: "", store: null };
-          process.stderr.write(`[agy-a2a] 偵測到 inbox.json 損毀，已備份至 ${path.basename(backupPath)} 並重建\n`);
-        } catch {}
+      // N14：若本程序已持有非同步檔案鎖，直接備份重建，避免同步鎖死鎖 5 秒回 500
+      if (lockHeld || isFileLockHeldInProcess(INBOX_PATH)) {
+        let raw = "";
+        try { raw = fs.readFileSync(INBOX_PATH, "utf8"); } catch {}
+        return repairCorruptInboxFile(raw);
+      }
+      try {
+        return withFileLockSync(
+          INBOX_PATH,
+          () => {
+            sleepSync(15);
+            let retryRaw = "";
+            try {
+              retryRaw = fs.readFileSync(INBOX_PATH, "utf8");
+              const retryParsed = retryRaw.trim() ? JSON.parse(retryRaw) : {};
+              if (retryParsed && typeof retryParsed === "object" && !Array.isArray(retryParsed)) {
+                const { inbox } = migrateInboxObject(retryParsed);
+                return {
+                  tasks: inbox.tasks,
+                  outbound: inbox.outbound,
+                  contextMap: { ...inbox.contextMap },
+                };
+              }
+            } catch (retryErr) {
+              if (retryErr && retryErr.code === "ENOENT") {
+                return { tasks: [], outbound: [], contextMap: {} };
+              }
+            }
+            return repairCorruptInboxFile(retryRaw);
+          },
+          { timeoutMs: 250 }
+        );
+      } catch {
         return { tasks: [], outbound: [], contextMap: {} };
-      });
+      }
     }
     if (throwOnIoError) {
       throw new Error(`讀取收件匣失敗 (${INBOX_PATH}): ${err.message}`);
@@ -899,15 +931,7 @@ async function saveInboxStore(store) {
   const working = allTasks.filter((t) => t && t.state === "TASK_STATE_WORKING");
   const nonWorking = allTasks.filter((t) => !t || t.state !== "TASK_STATE_WORKING");
 
-  // N4：依 Peer 公平配額淘汰非處理中任務，避免單一 Peer 洪泛擠掉其他 Peer 已完成的結果
-  const peerCounts = new Map();
-  for (const t of nonWorking) {
-    const p = (t && t.fromPeer) || "unknown";
-    peerCounts.set(p, (peerCounts.get(p) || 0) + 1);
-  }
-  const distinctPeers = Math.max(1, peerCounts.size);
-  const perPeerCap = Math.max(10, Math.floor(MAX_INBOX_TASKS / distinctPeers));
-
+  // N4 / N15：同時追蹤各 Peer 任務筆數與位元組用量，避免大訊息洪泛擠掉其他 Peer 已完成結果
   const taskBytes = (t) => {
     try {
       return Buffer.byteLength(JSON.stringify(t), "utf8") + 1;
@@ -929,6 +953,17 @@ async function saveInboxStore(store) {
   const nonWorkingSizes = keptNonWorking.map(taskBytes);
   const workingSizes = keptWorking.map(taskBytes);
   const outboundSizes = trimmedOutbound.map(taskBytes);
+
+  const peerCounts = new Map();
+  const peerBytes = new Map();
+  for (let i = 0; i < keptNonWorking.length; i++) {
+    const p = (keptNonWorking[i] && keptNonWorking[i].fromPeer) || "unknown";
+    peerCounts.set(p, (peerCounts.get(p) || 0) + 1);
+    peerBytes.set(p, (peerBytes.get(p) || 0) + nonWorkingSizes[i]);
+  }
+  const distinctPeers = Math.max(1, peerCounts.size);
+  const perPeerCap = Math.max(10, Math.floor(MAX_INBOX_TASKS / distinctPeers));
+
   let estBytes =
     nonWorkingSizes.reduce((a, b) => a + b, 0) +
     workingSizes.reduce((a, b) => a + b, 0) +
@@ -936,16 +971,37 @@ async function saveInboxStore(store) {
     Buffer.byteLength(JSON.stringify(trimmedCtx), "utf8") +
     128;
 
-  // 優先淘汰「超過公平配額且數量最多」Peer 的最舊非處理中任務
-  const removeNonWorkingFairly = () => {
+  // 優先淘汰超額最多（依筆數或位元組）Peer 的最舊非處理中任務
+  const removeNonWorkingFairly = (mode = "count") => {
     if (keptNonWorking.length === 0) return false;
     let targetPeer = null;
-    let maxOver = 0;
-    for (const [p, c] of peerCounts.entries()) {
-      const over = c - perPeerCap;
-      if (over > maxOver) {
-        maxOver = over;
-        targetPeer = p;
+    if (mode === "bytes") {
+      const perPeerByteCap = Math.max(64 * 1024, Math.floor(MAX_INBOX_BYTES / Math.max(1, peerBytes.size)));
+      let maxOver = 0;
+      for (const [p, b] of peerBytes.entries()) {
+        const over = b - perPeerByteCap;
+        if (over > maxOver) {
+          maxOver = over;
+          targetPeer = p;
+        }
+      }
+      if (targetPeer === null) {
+        let maxBytes = -1;
+        for (const [p, b] of peerBytes.entries()) {
+          if (b > maxBytes) {
+            maxBytes = b;
+            targetPeer = p;
+          }
+        }
+      }
+    } else {
+      let maxOver = 0;
+      for (const [p, c] of peerCounts.entries()) {
+        const over = c - perPeerCap;
+        if (over > maxOver) {
+          maxOver = over;
+          targetPeer = p;
+        }
       }
     }
     const idx =
@@ -960,11 +1016,14 @@ async function saveInboxStore(store) {
     const nextCount = (peerCounts.get(p) || 1) - 1;
     if (nextCount <= 0) peerCounts.delete(p);
     else peerCounts.set(p, nextCount);
+    const nextBytes = (peerBytes.get(p) || 0) - removedSize;
+    if (nextBytes <= 0) peerBytes.delete(p);
+    else peerBytes.set(p, nextBytes);
     return true;
   };
 
   while (keptNonWorking.length + keptWorking.length > MAX_INBOX_TASKS) {
-    if (!removeNonWorkingFairly()) {
+    if (!removeNonWorkingFairly("count")) {
       if (keptWorking.length > 1) {
         keptWorking.shift();
         estBytes -= workingSizes.shift() || 0;
@@ -974,9 +1033,9 @@ async function saveInboxStore(store) {
     }
   }
 
-  // N10：以預先計算的位元組數一次裁減至上限（O(n)），僅於最後序列化一次
+  // N10 / N15：以預先計算的位元組數依 Peer 公平裁減至上限（O(n)），僅於最後序列化一次
   while (estBytes > MAX_INBOX_BYTES) {
-    if (removeNonWorkingFairly()) continue;
+    if (removeNonWorkingFairly("bytes")) continue;
     if (trimmedOutbound.length > 0) {
       trimmedOutbound.shift();
       estBytes -= outboundSizes.shift() || 0;
@@ -1013,7 +1072,7 @@ async function saveInboxStore(store) {
  */
 async function mutateInboxStore(mutator) {
   return withFileLock(INBOX_PATH, async () => {
-    const store = loadInboxStore({ bypassCache: false, throwOnIoError: true });
+    const store = loadInboxStore({ bypassCache: false, throwOnIoError: true, lockHeld: true });
     const workingCopy = {
       tasks: store.tasks.map((t) => (t ? { ...t } : t)),
       outbound: store.outbound.map((o) => (o ? { ...o } : o)),
@@ -1636,7 +1695,7 @@ async function handleInboundRpc(req, res, sourceIps = []) {
         {
           jsonrpc: "2.0",
           id: null,
-          error: { code: -32029, message: "Too Many Requests: 認證失敗次數過多，請稍後再試" },
+          error: { code: -32029, message: "Too Many Requests: Too many authentication failures; please retry later" },
         },
         { "Retry-After": "60" }
       );
@@ -1714,7 +1773,7 @@ async function handleInboundRpc(req, res, sourceIps = []) {
     return;
   }
 
-  // L5：嚴格驗證 JSON-RPC 2.0 必填欄位
+  // L5：嚴格驗證 JSON-RPC 2.0 必填欄位並拒絕缺少 id 的通知請求
   if (
     !rpc ||
     typeof rpc !== "object" ||
@@ -1729,6 +1788,17 @@ async function handleInboundRpc(req, res, sourceIps = []) {
       error: {
         code: -32600,
         message: "Invalid Request: Expected JSON-RPC 2.0 object with a non-empty string method",
+      },
+    });
+    return;
+  }
+  if (!Object.prototype.hasOwnProperty.call(rpc, "id") || rpc.id === undefined) {
+    sendJson(res, 400, {
+      jsonrpc: "2.0",
+      id: null,
+      error: {
+        code: -32600,
+        message: "Invalid Request: JSON-RPC notifications (missing 'id') are not supported",
       },
     });
     return;
@@ -1750,7 +1820,7 @@ async function handleInboundRpc(req, res, sourceIps = []) {
         id,
         error: {
           code: -32029,
-          message: `Too Many Requests: Peer ${auth.peerName} 請求頻率超過每分鐘 ${rateLimit} 次上限`,
+          message: `Too Many Requests: Peer ${auth.peerName} exceeded rate limit (${rateLimit}/min)`,
         },
       },
       { "Retry-After": "60" }
@@ -1765,7 +1835,7 @@ async function handleInboundRpc(req, res, sourceIps = []) {
       sendJson(res, 200, {
         jsonrpc: "2.0",
         id,
-        error: { code: -32602, message: "params.message.parts 必須包含至少一段文字內容" },
+        error: { code: -32602, message: "Invalid params: params.message.parts must contain at least one text part" },
       });
       return;
     }
@@ -1775,7 +1845,7 @@ async function handleInboundRpc(req, res, sourceIps = []) {
       sendJson(res, 200, {
         jsonrpc: "2.0",
         id,
-        error: { code: -32602, message: `訊息長度 ${text.length} 字元超過上限 ${maxChars} 字元` },
+        error: { code: -32602, message: `Invalid params: Message length ${text.length} exceeds limit (${maxChars} characters)` },
       });
       return;
     }
@@ -1790,7 +1860,7 @@ async function handleInboundRpc(req, res, sourceIps = []) {
       sendJson(res, 200, {
         jsonrpc: "2.0",
         id,
-        error: { code: -32602, message: "taskId / contextId 格式不正確（限 1～128 個英數與 ._:@- 字元）" },
+        error: { code: -32602, message: "Invalid params: Invalid taskId / contextId format (1-128 characters: A-Za-z0-9._:@-)" },
       });
       return;
     }
@@ -2187,10 +2257,15 @@ async function handleHttpRequest(req, res) {
         sendJson(res, 403, { error: "Forbidden: 不允許的跨站 Origin 請求" });
         return;
       }
+      // N16：先檢查限流再比對金鑰，超過門檻立即回 429 而不進行金鑰驗證，真正減緩猜測速率
+      if (setupUnlockLimiter.count("local") >= getAuthRateLimitMax()) {
+        req.resume();
+        sendJson(res, 429, { error: "Too Many Requests: 解鎖失敗次數過多，請稍後再試" }, { "Retry-After": "30" });
+        return;
+      }
       const body = await readJsonBody(req, res);
       if (!body) return;
       const providedKey = typeof body.key === "string" ? body.key.trim() : "";
-      // N8：合法金鑰一律可解鎖並重置計數器，避免遠端透過轉發錯誤嘗試封鎖本機解鎖
       if (providedKey && safeTokenEquals(providedKey, SETUP_ACCESS_KEY)) {
         setupUnlockLimiter.reset("local");
         sendJson(
@@ -2201,10 +2276,6 @@ async function handleHttpRequest(req, res) {
             "Set-Cookie": `${SETUP_SESSION_COOKIE_NAME}=${SETUP_SESSION_COOKIE_VALUE}; HttpOnly; SameSite=Strict; Path=/`,
           }
         );
-        return;
-      }
-      if (setupUnlockLimiter.count("local") >= getAuthRateLimitMax()) {
-        sendJson(res, 429, { error: "Too Many Requests: 解鎖失敗次數過多，請稍後再試" }, { "Retry-After": "60" });
         return;
       }
       setupUnlockLimiter.record("local");

@@ -1,5 +1,5 @@
 /**
- * AGY A2A 本機 Web 管理控制台（HTML 產生器 v1.9.0）
+ * AGY A2A 本機 Web 管理控制台（HTML 產生器 v1.9.1）
  *
  * 僅供本機直連 loopback（127.0.0.1 / ::1，禁止反向代理存取），並驗證 Host / Origin / CSRF Token 與 CSP nonce：
  * 1. 本機 A2A Port 與所有可用網路位址（VPN / 區網）
@@ -639,7 +639,7 @@ export function renderSetupHtml(csrfToken = "", cspNonce = "", initialLang = "")
     </table>
   </section>
 
-  <footer>AGY A2A v1.9.0 — <span data-i18n="footerLanOnly">僅限 VPN 或受信任內網環境使用</span></footer>
+  <footer>AGY A2A v1.9.1 — <span data-i18n="footerLanOnly">僅限 VPN 或受信任內網環境使用</span></footer>
 </div>
 
 <div id="toast" class="toast"></div>

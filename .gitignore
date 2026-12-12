@@ -8,6 +8,8 @@ inbox.json
 *.tmp
 *.lock
 *.corrupt-*
+*.setup-key
+.acp-workspaces/
 
 # Environment files
 .env

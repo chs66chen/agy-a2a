@@ -705,6 +705,15 @@ export function withFileLockSync(filePath, fn, { timeoutMs = 5000, staleMs = 150
 }
 
 const asyncQueues = new Map();
+const activeAsyncLocks = new Set();
+
+/**
+ * 判斷本程序目前是否已持有指定檔案的同步或非同步跨程序檔案鎖（供損毀復原重入使用）。
+ */
+export function isFileLockHeldInProcess(filePath) {
+  const lockPath = `${path.resolve(filePath)}.lock`;
+  return (heldLocks.get(lockPath) || 0) > 0 || activeAsyncLocks.has(lockPath);
+}
 
 /**
  * 非同步跨程序檔案鎖（程序內 Promise FIFO 佇列 + 跨程序 O_EXCL 非同步退避，絕不使用 Atomics.wait）。
@@ -739,9 +748,11 @@ export function withFileLock(filePath, fn, { timeoutMs = 5000, staleMs = 15000 }
         }
       }
 
+      activeAsyncLocks.add(lockPath);
       try {
         return await fn();
       } finally {
+        activeAsyncLocks.delete(lockPath);
         try { await handle.close(); } catch {}
         try { await fs.promises.unlink(lockPath); } catch {}
       }

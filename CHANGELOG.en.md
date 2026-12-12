@@ -8,6 +8,18 @@
 
 ---
 
+## [v1.9.1] - 2026-12-12
+
+### Re-Review Regression & Residual Fixes (N13–N19)
+- **N14 / N18 Fixed runtime corrupt `inbox.json` / `peers.json` lock deadlock**: Added `isFileLockHeldInProcess()` and passed `lockHeld: true` inside `mutateInboxStore()` / `mutateConfig()` so corruption repair runs immediately without calling `withFileLockSync` / `sleepSync` (fixing the 5s freeze and HTTP `500` regression). Unlocked paths use a short `250ms` lock timeout and `15ms` retry wait.
+- **N13 / N17 Moved default workspace outside config dir & prevented name collisions**: Default ACP workspace moved to `~/.agy-a2a/workspaces` with `forbiddenAncestors` preventing placement inside the config directory (blocking `../../peers.json` access). Per-peer subdirectories append an 8-hex SHA-256 hash (`<slug>-<hash>`) so `"a b"` and `"a_b"` stay isolated. Added `*.setup-key` and `.acp-workspaces/` to `.gitignore`.
+- **N15 Byte-based per-peer fair quota**: `saveInboxStore()` now tracks both per-peer counts and per-peer byte usage; byte-cap eviction (`4 MB`) prioritizes the peer furthest above its byte share (or largest total usage), preventing large-message floods from evicting another peer's completed tasks.
+- **N16 Unlock rate limit checked before key comparison**: `POST /api/setup-unlock` checks its 30s limiter before calling `safeTokenEquals`, returning `429` (`Retry-After: 30`) immediately when exceeded.
+- **N19 (L5 + L11 residuals)**: Rejects JSON-RPC notifications missing `id` with HTTP `400` / `-32600`, and converts the remaining 5 Chinese remote RPC error messages in `handleInboundRpc` to standard English.
+- **Tests**: Expanded suite to **69 tests** under `--unhandled-rejections=strict`, adding regressions for runtime corruption recovery (N14), byte-flood fair quota (N15), and N13/N17/N19.
+
+---
+
 ## [v1.9.0] - 2026-12-12
 
 ### Re-Review Fixes (N1–N12)

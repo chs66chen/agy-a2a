@@ -8,6 +8,18 @@
 
 ---
 
+## [v1.9.1] - 2026-12-12
+
+### 複審退步與殘餘修復（N13–N19）
+- **N14 / N18 修復執行中 `inbox.json` / `peers.json` 損毀鎖死退步**：新增 `isFileLockHeldInProcess()`，在 `mutateInboxStore()` / `mutateConfig()` 已持有非同步鎖時傳入 `lockHeld: true` 直接備份重建，不再呼叫 `withFileLockSync` 與 `sleepSync` 造成 5 秒凍結與 `HTTP 500`。非持鎖路徑短逾時改為 `250ms`、重讀延遲 `15ms`。
+- **N13 / N17 隔離工作區移出設定目錄並防名稱碰撞**：預設 ACP 工作區改為 `~/.agy-a2a/workspaces`（並透過 `forbiddenAncestors` 禁止位於設定目錄內，防止以 `../../peers.json` 讀取憑證）；每 Peer 子目錄加上 `SHA-256` 前 8 碼雜湊（`<slug>-<hash>`），避免 `"a b"` 與 `"a_b"` 共用同一資料夾；`.gitignore` 補上 `*.setup-key` 與 `.acp-workspaces/`。
+- **N15 位元組公平配額**：`saveInboxStore()` 同時追蹤各 Peer 筆數與位元組用量；觸發位元組上限（`4 MB`）時優先淘汰超額最多／用量最大 Peer 的最舊非處理中任務，防止大訊息洪泛擠掉其他 Peer 已完成的結果。
+- **N16 解鎖限流改至金鑰比對之前**：`POST /api/setup-unlock` 改用 30 秒滑動視窗限流，達門檻時立即回傳 `429`（`Retry-After: 30`）且不執行 `safeTokenEquals` 比對，真正限制暴力猜測速率。
+- **N19（L5 + L11 殘餘）**：拒絕缺少 `id` 的 JSON-RPC 通知請求（回 HTTP `400` / `-32600`）；將 `handleInboundRpc` 剩餘 5 處中文錯誤訊息（認證限流、Peer 限流、缺文字、超長、`taskId`/`contextId` 格式）統一改為標準英文。
+- **測試**：測試套件擴充至 **69 項**（新增 N14 執行中損毀回復、N15 位元組洪泛公平配額、N13/N17/N19 驗證），全面啟用 `--unhandled-rejections=strict` 並於雙語環境全數通過。
+
+---
+
 ## [v1.9.0] - 2026-12-12
 
 ### 複審修復（N1–N12）
