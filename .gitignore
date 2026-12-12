@@ -3,6 +3,12 @@ peers.json
 inbox.json
 *.local.json
 
+# Migration backups, atomic-write temp files, lock files, corrupted-file snapshots (may contain tokens)
+*.bak-*
+*.tmp
+*.lock
+*.corrupt-*
+
 # Environment files
 .env
 .env.*

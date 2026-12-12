@@ -1,7 +1,6 @@
 {
+  "schemaVersion": 2,
   "defaultPeer": "openclaw",
-  "sharedTokenEnv": "A2A_ANTIGRAVITY_TOKEN",
-  "sharedToken": "",
   "inbound": {
     "enabled": true,
     "host": "0.0.0.0",
@@ -9,7 +8,17 @@
     "advertisedUrl": "",
     "agentName": "Antigravity",
     "agentDescription": "Google Antigravity Agent (A2A v1.0 Bidirectional Endpoint)",
-    "blockingWaitMs": 60000
+    "blockingWaitMs": 60000,
+    "allowedCidrs": [
+      "10.0.0.0/8",
+      "172.16.0.0/12",
+      "192.168.0.0/16",
+      "100.64.0.0/10",
+      "fc00::/7"
+    ],
+    "maxPendingTasks": 20,
+    "maxMessageChars": 32768,
+    "peerRateLimitPerMin": 30
   },
   "autoReply": {
     "enabled": true,
@@ -21,24 +30,32 @@
     "mode": "auto",
     "sandbox": true,
     "timeoutSec": 120,
-    "continueContext": true
+    "continueContext": true,
+    "maxConcurrency": 2
   },
   "peers": {
     "openclaw": {
       "url": "http://192.0.2.10:18789",
       "rpcPath": "/a2a/v1",
       "cardPath": "/.well-known/agent-card.json",
-      "tokenEnv": "A2A_ANTIGRAVITY_TOKEN",
-      "token": "",
-      "description": "OpenClaw A2A Gateway（範例，請改為你的 VPN 或內網位址）"
+      "description": "OpenClaw A2A Gateway（範例，請改為你的 VPN 或內網位址）",
+      "inboundToken": "",
+      "inboundTokenEnv": "",
+      "outboundToken": "",
+      "outboundTokenEnv": "",
+      "allowedCidrs": []
     },
     "hermes": {
       "url": "http://192.0.2.20:9900",
       "rpcPath": "/",
       "cardPath": "/.well-known/agent-card.json",
-      "tokenEnv": "HERMES_A2A_TOKEN",
-      "token": "",
-      "description": "Hermes A2A Endpoint（範例，請改為你的 VPN 或內網位址）"
+      "description": "Hermes A2A Endpoint（範例，請改為你的 VPN 或內網位址）",
+      "inboundToken": "",
+      "inboundTokenEnv": "HERMES_INBOUND_TOKEN",
+      "outboundToken": "",
+      "outboundTokenEnv": "HERMES_OUTBOUND_TOKEN",
+      "allowedCidrs": ["100.64.0.0/10"],
+      "rateLimitPerMin": 20
     }
   }
 }

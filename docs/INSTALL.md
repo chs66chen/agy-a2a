@@ -2,7 +2,7 @@
 
 **語言 / Language**: 繁體中文 | [English](INSTALL.en.md) | [返回 README](../README.md)
 
-本文件說明如何在 **Windows**、**macOS** 與 **Linux** 上安裝、設定、驗證並串接 **AGY A2A**（Antigravity 雙向多代理外掛 v1.4.0）。
+本文件說明如何在 **Windows**、**macOS** 與 **Linux** 上安裝、升級、設定、驗證並串接 **AGY A2A**（Antigravity 雙向多代理外掛 v1.5.0）。
 
 > [!CAUTION]
 > **嚴重警告：本外掛「一定只能在受信任內網或加密 VPN 環境內使用」！**
@@ -17,11 +17,9 @@
 
 ## 1. 系統需求
 
-- **Node.js**：建議 **18.0 或以上**（外掛執行期為零外部依賴，直接使用 Node.js 內建模組）
-- **Antigravity Desktop / CLI (`agy`)**：須已安裝並可正常執行
-- **Git**：用於下載與更新外掛（或改以 ZIP 下載解壓縮）
-
-檢查 Node.js 版本：
+- **Node.js**：**18.0 或以上**（執行期零外部依賴，僅使用 Node.js 內建模組）
+- **Antigravity Desktop / CLI (`agy`)**：已安裝且可正常執行
+- **Git**：用於下載與更新外掛（或改以 ZIP 下載後解壓縮）
 
 ```bash
 node --version
@@ -46,28 +44,61 @@ git clone https://github.com/chs66chen/agy-a2a.git $pluginDir
 git clone https://github.com/chs66chen/agy-a2a.git ~/.gemini/config/plugins/agy-a2a
 ```
 
-安裝完成後，請**重新啟動 Antigravity**。外掛會透過 `mcp_config.json` 自動與 Antigravity 同步啟動與關閉：
-- 開啟 Antigravity → 自動啟動本機 Inbound Server（預設 Port `9999`）
-- 關閉 Antigravity → 自動停止 `agy acp` 子程序並釋放 Port，不殘留背景行程
+安裝完成後請**重新啟動 Antigravity**。外掛透過 `mcp_config.json` 與 Antigravity 同步啟動與關閉：
+- 開啟 Antigravity：自動啟動本機 Inbound Server（預設 Port `9999`）
+- 關閉 Antigravity：自動停止 `agy acp` 子程序並釋放 Port，不殘留背景行程
 
 > [!TIP]
-> 若你先前曾安裝舊版 `openclaw-a2a`，請先停用或移除舊目錄（避免同時搶佔 Port `9999`），或先備份舊設定檔再遷移所需 Peer 設定。
+> 若先前安裝過舊版 `openclaw-a2a`，請先停用或移除舊目錄，避免兩者同時搶佔 Port `9999`。舊設定檔可直接複製到新目錄，啟動時會自動遷移（見第 3 節）。
 
 ---
 
-## 3. 初始化設定與 Token 管理
+## 3. 從舊版升級（自動遷移）
 
-你有兩種方式建立本機設定檔 `peers.json`：
+v1.5.0 起設定檔改為 **schema v2**：取消全域共用 Token，改由每個 Peer 各自擁有 **Inbound Token**（對方呼叫本機時使用）與 **Outbound Token**（本機呼叫對方時使用），並新增來源 IP 白名單與流量限制。
 
-### 方式 A：自動初始化（推薦）
+### 自動遷移（預設）
 
-首次啟動 Antigravity 時，外掛若偵測不到 `peers.json` 或共用 Token，會自動產生一組 **256-bit 安全 Token** 並寫入外掛目錄下的 `peers.json`。
+外掛啟動時會自動偵測舊版 `peers.json` / `inbox.json` 並升級：
 
-### 方式 B：從範例檔手動複製
+- **自動備份**：先建立 `peers.json.v1.bak-<時間>`、`inbox.json.v1.bak-<時間>`，再以原子寫入產生新檔
+- **連線不中斷**：原本使用共用 Token 的 Peer，收發 Token 都沿用原值，對端無需立即修改
+- **預設來源白名單**：自動套用 `10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`100.64.0.0/10`（Tailscale）、`fc00::/7`，只允許內網／VPN 連入
+- **收件匣隔離**：沒有來源的舊任務會標記為 `legacy:unknown`（任何 Peer 都無法讀取），ACP Session 對應改為依 Peer 隔離
 
-你也可以先複製 `peers.example.json` 為 `peers.json`，再依需求調整：
+### 手動遷移（CLI）
 
-- Windows PowerShell：
+先預覽再執行（輸出內容不含任何 Token 明文）：
+
+```bash
+cd ~/.gemini/config/plugins/agy-a2a
+
+# 預覽，不寫入任何檔案
+node server/migrate.mjs --dry-run
+
+# 實際遷移（自動建立備份）
+node server/migrate.mjs
+
+# 指定路徑或以 JSON 格式輸出報告
+node server/migrate.mjs --config ./peers.json --inbox ./inbox.json --json
+```
+
+> [!IMPORTANT]
+> 遷移後，管理控制台會對「多個 Peer 共用同一組 Inbound Token」與「收發同一組 Token」顯示警示。請盡快在 `/setup` 為每個 Peer **輪替獨立的 Inbound Token**，並向對方索取**不同的 Outbound Token**。備份檔含有 Token 明文，確認升級無誤後請妥善保存或刪除。
+
+---
+
+## 4. 初始化設定與 Token 管理
+
+### 新安裝
+
+全新安裝時不會預先建立任何 Token。透過 `/setup` 或 `a2a_configure_peer` 新增 Peer 時，系統會**自動為該 Peer 產生 256-bit Inbound Token**。
+
+### 從範例檔建立
+
+也可以複製 `peers.example.json` 為 `peers.json` 後再調整：
+
+- Windows（PowerShell）：
   ```powershell
   Copy-Item "$env:USERPROFILE\.gemini\config\plugins\agy-a2a\peers.example.json" `
             "$env:USERPROFILE\.gemini\config\plugins\agy-a2a\peers.json"
@@ -77,44 +108,61 @@ git clone https://github.com/chs66chen/agy-a2a.git ~/.gemini/config/plugins/agy-
   cp ~/.gemini/config/plugins/agy-a2a/peers.example.json ~/.gemini/config/plugins/agy-a2a/peers.json
   ```
 
+### Token 欄位說明
+
+| 欄位 | 方向 | 說明 |
+| :--- | :--- | :--- |
+| `inboundToken` / `inboundTokenEnv` | 對方 → Antigravity | 對方呼叫本機時必須帶上的 Bearer Token，由本機產生後交給對方 |
+| `outboundToken` / `outboundTokenEnv` | Antigravity → 對方 | 本機呼叫對方時送出的 Bearer Token，由對方提供 |
+
+- `*TokenEnv` 有設定且該環境變數存在時，優先使用環境變數的值。
+- 每個 Peer 的 Inbound Token 必須不同，否則系統無法分辨來源身分。
+- Inbound 與 Outbound 應使用不同的值，避免任一端外洩就雙向失守。
+
 > [!IMPORTANT]
-> `peers.json` 與 `inbox.json` 僅保存在你的本機電腦，已透過 `.gitignore` 排除，切勿提交到任何公開倉庫，也勿將 Token 明文貼到公開論壇或群組。
+> `peers.json`、`inbox.json` 與遷移備份檔只存在你的本機，已透過 `.gitignore` 排除。切勿提交到任何倉庫，也不要把 Token 明文貼到公開論壇或群組。
 
 ---
 
-## 4. 使用本機 Web 管理控制台（`/setup`）
+## 5. 使用本機 Web 管理控制台（`/setup`）
 
-在瀏覽器開啟：
+在本機瀏覽器開啟：
 
 ```text
 http://127.0.0.1:9999/setup
 ```
 
-（本機直接開啟 `http://127.0.0.1:9999` 亦會自動導向 `/setup`。基於安全考量，此頁面僅限本機 loopback `127.0.0.1` / `::1` 存取。）
+基於安全考量，此頁面只接受本機 loopback（`127.0.0.1` / `::1`）連線，並強制驗證 `Host`、`Origin` 與每次啟動隨機產生的 CSRF Token。
 
-在管理控制台可完成以下操作（修改後即時寫入 `peers.json`，多數項目免重啟）：
+控制台功能（修改後立即寫入 `peers.json`，多數項目免重啟）：
 
-1. **檢視本機連線位址**：列出所有偵測到的 IPv4 位址（如 VPN / 區網介面），方便複製給對端代理使用。
-2. **管理共用 Token**：檢視、複製或一鍵重新產生 `A2A_ANTIGRAVITY_TOKEN`（不會影響擁有獨立專屬 Token 的 Peer）。
-3. **新增 / 編輯 / 測試 Peers**：
-   - 輸入 Peer 名稱（例如 `openclaw`、`hermes`）、目標 VPN / 內網 URL、JSON-RPC 路徑（OpenClaw 常用 `/a2a/v1`；Hermes 常用 `/`）。
-   - 可選擇「使用本機共用 Token」或「獨立專屬 Token」。
-   - 點擊「測試」可立即驗證對方 Agent Card 是否可連通。
-4. **調整本機 Inbound 與 `agy acp` 參數**：
-   - **本機監聽 Host**：預設 `0.0.0.0`；若希望只綁定單一內網或 VPN 介面，可改填該介面的 IP（修改 Host 或 Port 後需重啟 Antigravity 生效）。
-   - **對外 Advertised URL**：留空會自動偵測；建議填入你的 VPN IP 或內網 IP（例如 `http://192.0.2.10:9999`）。
-   - **agy 執行檔路徑與工作區目錄**：留空會自動偵測系統預設 `agy` 與目前工作區。
-   - **思考強度（`effort`）與執行模式（`mode`）**：預設 `low` / `auto` 並啟用 `--sandbox`。
+1. **本機連線位址**：列出偵測到的 IPv4 介面（VPN / 區網），方便複製給對端。
+2. **安全狀態與來源白名單**：
+   - 顯示網路曝露與 Token 衛生警示，例如監聽所有介面、偵測到公網 IP、Token 重複、收發同一組 Token。
+   - 可編輯全域 `allowedCidrs`、待處理任務上限、訊息長度上限，以及每個 Peer 的每分鐘請求上限。
+3. **Peer 管理**：
+   - 新增、編輯、測試、刪除 Peer。
+   - 分別設定 Inbound / Outbound Token（或環境變數名稱）、Peer 專屬白名單與頻率上限。
+   - 一鍵「輪替 Inbound」。
+4. **Inbound 與 `agy acp` 參數**：
+   - 可設定監聽 Host（建議填 VPN／內網介面 IP）、Port、Advertised URL、工作區、模型、思考強度、模式、逾時與最大並行數。
+   - `agyPath` 為唯讀，只能手動編輯 `peers.json`。
+
+> [!NOTE]
+> 為防範提示詞注入，沙盒、工作區、執行模式、監聽 Host、來源白名單與 Token 環境變數**無法透過 AI 對話工具（`a2a_configure_peer`）修改**，只能在 `/setup` 操作或手動編輯 `peers.json`。對話工具也只能「停用」自動回覆，不能「啟用」。
 
 ---
 
-## 5. VPN 與內網防火牆設定
+## 6. 網路與防火牆設定（僅限內網 / VPN）
 
-為了只讓 VPN 或內網裝置連入 Port `9999`，建議依你的作業系統限制存取來源：
+需要同時設定兩層防護：
+
+1. **外掛內建來源白名單**（`inbound.allowedCidrs`）：不在白名單內的來源，所有請求（含 `/health`）都會收到 `403`。
+2. **作業系統防火牆**：只放行 VPN／內網網段。
 
 ### Windows 防火牆（系統管理員 PowerShell）
 
-僅允許 **私人網路（Private）** 連線：
+只允許 **私人網路（Private）**：
 
 ```powershell
 New-NetFirewallRule `
@@ -126,7 +174,7 @@ New-NetFirewallRule `
   -Action Allow
 ```
 
-若要更嚴格地只允許特定內網或 VPN 網段（請將 `<YOUR_SUBNET>` 換成你的實際網段，例如內網 `/24` 或 VPN 網段）：
+只允許特定 VPN／內網網段（將 `<YOUR_SUBNET>` 換成實際網段）：
 
 ```powershell
 New-NetFirewallRule `
@@ -140,25 +188,33 @@ New-NetFirewallRule `
 
 ### Linux（UFW 範例）
 
-僅允許特定 VPN / 內網網段：
-
 ```bash
 sudo ufw allow from <YOUR_SUBNET> to any port 9999 proto tcp
 ```
 
+> [!TIP]
+> 建議把 `/setup` 中的「本機監聽 Host」改成 VPN 介面 IP（例如 Tailscale 的 `100.x.y.z`），只監聽單一介面，進一步縮小攻擊面。
+
 ---
 
-## 6. 對端代理串接範例
+## 7. 對端代理串接範例
 
-以下範例皆使用 RFC 5737 文件保留位址 `192.0.2.10` 與 `<YOUR_TOKEN>` 佔位符。實際設定時，請替換為你從 `http://127.0.0.1:9999/setup` 複製的 **VPN / 內網 IP** 與 **Bearer Token**。
+以下範例使用 RFC 5737 文件保留位址（`192.0.2.10`、`192.0.2.20`）與佔位符。實際設定時，請替換為 `/setup` 中顯示的 **VPN／內網 IP** 與 Token。
 
 ### OpenClaw 範例
 
-1. 在對端 `~/.openclaw/.env` 加入：
+1. 在 `/setup` 新增 Peer `openclaw`：
+   - **URL**：OpenClaw 的位址
+   - **Outbound Token**：OpenClaw 提供的 Token
+   - **Inbound Token**：留空會自動產生
+2. 在 OpenClaw 主機的 `~/.openclaw/.env` 加入：
    ```env
-   A2A_ANTIGRAVITY_TOKEN=<YOUR_TOKEN>
+   # OpenClaw → Antigravity（本機此 Peer 的 Inbound Token）
+   AGY_A2A_INBOUND_TOKEN=<YOUR_INBOUND_TOKEN>
+   # Antigravity → OpenClaw（本機此 Peer 的 Outbound Token）
+   AGY_A2A_OUTBOUND_TOKEN=<YOUR_OUTBOUND_TOKEN>
    ```
-2. 在對端 `~/.openclaw/openclaw.json` 的 `channels.a2a` 區塊加入：
+3. 在 `~/.openclaw/openclaw.json` 的 `channels.a2a` 區塊加入下列設定（欄位語意依 OpenClaw 版本可能不同，請依實際文件對應）：
    ```json
    {
      "channels": {
@@ -167,8 +223,8 @@ sudo ufw allow from <YOUR_SUBNET> to any port 9999 proto tcp
          "peers": {
            "antigravity": {
              "url": "http://192.0.2.10:9999/a2a/v1",
-             "token": "${A2A_ANTIGRAVITY_TOKEN}",
-             "outboundToken": "${A2A_ANTIGRAVITY_TOKEN}"
+             "token": "${AGY_A2A_OUTBOUND_TOKEN}",
+             "outboundToken": "${AGY_A2A_INBOUND_TOKEN}"
            }
          }
        }
@@ -176,57 +232,54 @@ sudo ufw allow from <YOUR_SUBNET> to any port 9999 proto tcp
    }
    ```
 
-### Hermes 或其他 A2A v1.0 相容代理範例
+### Hermes 或其他 A2A v1.0 相容代理
 
-在管理控制台新增 Peer（例如名稱 `hermes`）：
-- **目標 URL**：對端代理的 VPN / 內網位址（例如 `http://192.0.2.20:9900`）
-- **JSON-RPC 路徑**：`/`（或對方實際提供的 A2A 路徑）
-- **Token 模式**：取消勾選「使用本機共用 Token」，填入獨立專屬環境變數名稱（如 `HERMES_A2A_TOKEN`）與專屬 Token。
-- 在對端設定回連 Antigravity 時，使用：
-  - **RPC URL**：`http://192.0.2.10:9999/a2a/v1`
-  - **Agent Card URL**：`http://192.0.2.10:9999/.well-known/agent-card.json`
-  - **Authorization Header**：`Bearer <HERMES_INDEPENDENT_TOKEN>`
+在 `/setup` 新增 Peer（例如 `hermes`）：
+
+- **目標 URL**：對端的 VPN／內網位址（例如 `http://192.0.2.20:9900`）
+- **JSON-RPC 路徑**：`/`（或對方實際提供的路徑）
+- **Inbound Token**：自動產生後交給對方
+- **Outbound Token**：填入對方提供的 Token
+- **專屬來源白名單**（選填）：例如只允許 `100.64.0.0/10`
+
+對端回連 Antigravity 時使用：
+
+- **RPC URL**：`http://192.0.2.10:9999/a2a/v1`
+- **Agent Card URL**：`http://192.0.2.10:9999/.well-known/agent-card.json`
+- **Authorization Header**：`Bearer <HERMES_INBOUND_TOKEN>`
 
 ---
 
-## 7. 安裝驗證
-
-### 檢查本機端點
+## 8. 安裝驗證
 
 ```bash
-# 健康檢查
+# 健康檢查（本機可看到詳細狀態；遠端僅回傳最小資訊）
 curl http://127.0.0.1:9999/health
 
 # Agent Card 探索
 curl http://127.0.0.1:9999/.well-known/agent-card.json
 ```
 
-### 執行完整端到端測試（20 項）
+執行完整端到端、安全防護與遷移測試（35 項）：
 
 ```bash
 cd ~/.gemini/config/plugins/agy-a2a
 node server/test_a2a_mcp.mjs
 ```
 
-（Windows PowerShell 請將路徑換成 `$env:USERPROFILE\.gemini\config\plugins\agy-a2a`。）
-
-全部通過會顯示：
-
-```text
-PASS 1/20: ...
-...
-全部 20 項 Antigravity A2A + 輔助側邊欄看板端到端測試通過！
-```
+（Windows PowerShell 請改用 `$env:USERPROFILE\.gemini\config\plugins\agy-a2a`。）全部通過時會顯示 `全部 35 項 ... 測試通過！`，exit code 為 `0`。
 
 ---
 
-## 8. 常見問題排解
+## 9. 常見問題排解
 
 | 問題 | 處理方式 |
 | :--- | :--- |
-| **Port `9999` 已被佔用（`EADDRINUSE`）** | 檢查是否有舊版 `openclaw-a2a` 或其他服務佔用；也可透過 `peers.json` 的 `inbound.port` 或環境變數 `OPENCLAW_A2A_PORT` 改用其他 Port。 |
-| **對端連不到 Antigravity** | 確認雙方位於同一個 VPN 或內網網段、Windows/Linux 防火牆已放行該網段的 TCP `9999`，並確認對端使用正確的 `rpcUrl`。 |
-| **回傳 `401 Unauthorized`** | 確認對端的 `Authorization: Bearer <TOKEN>` 與本機 `/setup` 顯示的共用 Token 或該 Peer 獨立 Token 完全一致（無多餘空白或換行）。 |
-| **`agy acp` 啟動失敗或找不到執行檔** | 確認系統已安裝 `agy` CLI 並加入 `PATH`，或於 `/setup` 的「agy 執行檔路徑」填入完整路徑。 |
-| **管理控制台 `/setup` 顯示 `403 Forbidden`** | 基於安全考量，`/setup` 僅允許本機 loopback（`127.0.0.1` / `::1`）開啟，請在安裝外掛的該台電腦本機瀏覽器開啟。 |
-| **修改 `app/src/` 後看板沒有更新** | 請進入 `app/` 執行 `npm install && npm run build` 重新產生 `server/dashboard.html`，再重啟 Antigravity。 |
+| **Port `9999` 已被佔用（`EADDRINUSE`）** | 檢查是否有舊版 `openclaw-a2a` 或其他服務佔用；也可修改 `inbound.port` 或設定 `OPENCLAW_A2A_PORT`。 |
+| **對端收到 `403`（白名單）** | 對端 IP 不在 `inbound.allowedCidrs` 或該 Peer 的 `allowedCidrs` 內。請確認雙方位於同一個 VPN／內網，並在 `/setup` 調整白名單。 |
+| **對端收到 `401 Unauthorized`** | 對端送出的 Token 必須等於本機「該 Peer 的 Inbound Token」，而不是 Outbound Token。請確認沒有多餘的空白或換行。 |
+| **對端收到 `429 Too Many Requests`** | 可能原因：認證失敗太多次、超過 Peer 每分鐘請求上限，或待處理任務已達上限。請稍候再試，或在 `/setup` 調整上限。 |
+| **升級後連線中斷** | 先執行 `node server/migrate.mjs --dry-run` 檢查遷移結果；需要時可用 `peers.json.v1.bak-*` 備份還原後再次遷移。 |
+| **`agy acp` 無法啟動或找不到執行檔** | 確認已安裝 `agy` CLI 並加入 `PATH`，或手動在 `peers.json` 的 `autoReply.agyPath` 填入完整路徑。 |
+| **`/setup` 顯示 `403 Forbidden`** | `/setup` 只允許本機 loopback 存取，而且 `Host` 必須是 `127.0.0.1` / `localhost`。請在安裝外掛的同一台電腦開啟。 |
+| **修改 `app/src/` 後看板沒有更新** | 進入 `app/` 執行 `npm install && npm run build` 重新產生 `server/dashboard.html`，再重啟 Antigravity。 |

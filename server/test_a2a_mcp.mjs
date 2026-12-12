@@ -20,7 +20,7 @@ import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
 import readline from "node:readline";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -29,6 +29,13 @@ const SERVER_SCRIPT = path.join(__dirname, "a2a_mcp_server.mjs");
 
 const INITIAL_TOKEN = "test_shared_token_9876543210_abcdef";
 
+const TOTAL_TESTS = 35;
+let passCount = 0;
+function pass(label) {
+  passCount++;
+  console.log(`PASS ${passCount}/${TOTAL_TESTS}: ${label}`);
+}
+
 /**
  * 啟動模擬 OpenClaw 的遠端 Mock A2A HTTP Server。
  */
@@ -36,6 +43,12 @@ function startMockOpenClawServer() {
   const receivedAuthHeaders = [];
   const server = http.createServer((req, res) => {
     const reqUrl = new URL(req.url, "http://127.0.0.1");
+
+    if (req.method === "GET" && reqUrl.pathname === "/redirect-card") {
+      res.writeHead(302, { Location: "http://169.254.169.254/latest/meta-data" });
+      res.end();
+      return;
+    }
 
     if (req.method === "GET" && reqUrl.pathname === "/.well-known/agent-card.json") {
       res.writeHead(200, { "Content-Type": "application/json" });
@@ -314,10 +327,10 @@ async function main() {
       clientInfo: { name: "test-client", version: "0.0.1" },
     });
     assert.equal(initResp.result.serverInfo.name, "antigravity-a2a");
-    assert.equal(initResp.result.serverInfo.version, "1.4.0");
+    assert.equal(initResp.result.serverInfo.version, "1.5.0");
     assert.ok(initResp.result.capabilities.resources, "initialize 必須宣告 resources capability");
     assert.deepEqual((await client.send("ping", {})).result, {});
-    console.log("PASS 1/20: initialize 與 ping");
+    pass("initialize 與 ping");
 
     // 2. tools/list（16 個工具齊全：11 核心 + 1 看板 + 4 App 專用）
     const listResp = await client.send("tools/list", {});
@@ -340,13 +353,14 @@ async function main() {
       "a2a_send_message",
       "a2a_server_status",
     ]);
-    console.log("PASS 2/20: tools/list（16 個工具齊全）");
+    pass("tools/list（16 個工具齊全）");
 
     // 3. a2a_list_peers 與 a2a_server_status（無明文洩漏 + Port 資訊完整）
     const peersRes = await client.callTool("a2a_list_peers");
     assert.equal(peersRes.isError, false);
     assert.equal(peersRes.text.includes(INITIAL_TOKEN), false);
-    assert.equal(peersRes.json.hasSharedToken, true);
+    assert.ok(peersRes.json.peers.every((p) => p.hasInboundToken && p.hasOutboundToken));
+    assert.equal(peersRes.json.schemaVersion, 2);
     assert.equal(peersRes.json.inboundPort, inboundPort);
 
     const statusRes = await client.callTool("a2a_server_status");
@@ -355,13 +369,13 @@ async function main() {
     assert.equal(statusRes.json.listenPort, inboundPort);
     assert.equal(statusRes.json.rpcUrl, `http://127.0.0.1:${inboundPort}/a2a/v1`);
     assert.equal(statusRes.json.setupUrl, `http://127.0.0.1:${inboundPort}/setup`);
-    console.log("PASS 3/20: a2a_list_peers 與 a2a_server_status");
+    pass("a2a_list_peers 與 a2a_server_status（含自動遷移 schema v2）");
 
     // 4. a2a_discover（Outbound）
     const discoverRes = await client.callTool("a2a_discover", { peer: "openclaw" });
     assert.equal(discoverRes.isError, false);
     assert.equal(discoverRes.json.summary.name, "Mock OpenClaw Agent");
-    console.log("PASS 4/20: a2a_discover（Outbound）");
+    pass("a2a_discover（Outbound）");
 
     // 5. a2a_send_message（Outbound v1.0 + sharedToken）
     const sendRes = await client.callTool("a2a_send_message", { peer: "openclaw", text: "你好 OpenClaw" });
@@ -369,20 +383,20 @@ async function main() {
     assert.equal(sendRes.json.protocol, "v1.0");
     assert.equal(sendRes.json.text, "已收到：你好 OpenClaw");
     assert.equal(mockOpenClaw.receivedAuthHeaders[0].auth, `Bearer ${INITIAL_TOKEN}`);
-    console.log("PASS 5/20: a2a_send_message（Outbound v1.0 + 共用 Token）");
+    pass("a2a_send_message（Outbound v1.0 + Peer Outbound Token）");
 
     // 6. a2a_get_task 與 a2a_cancel_task（Outbound）
     const getRes = await client.callTool("a2a_get_task", { peer: "openclaw", task_id: "task-v1-001" });
     assert.equal(getRes.json.state, "TASK_STATE_COMPLETED");
     const cancelRes = await client.callTool("a2a_cancel_task", { peer: "openclaw", task_id: "task-v1-001" });
     assert.equal(cancelRes.json.state, "TASK_STATE_CANCELED");
-    console.log("PASS 6/20: a2a_get_task 與 a2a_cancel_task（Outbound）");
+    pass("a2a_get_task 與 a2a_cancel_task（Outbound）");
 
     // 7. a2a_send_message（Outbound v0.3 legacy fallback）
     const legacyRes = await client.callTool("a2a_send_message", { peer: "legacy", text: "測試 fallback" });
     assert.equal(legacyRes.json.protocol, "v0.3-legacy");
     assert.equal(legacyRes.json.text, "來自 v0.3 legacy 的回覆");
-    console.log("PASS 7/20: a2a_send_message（Outbound v0.3 legacy fallback）");
+    pass("a2a_send_message（Outbound v0.3 legacy fallback）");
 
     // 8. Inbound Agent Card 與 401 Token 驗證
     const cardResp = await fetch(`http://127.0.0.1:${inboundPort}/.well-known/agent-card.json`);
@@ -403,7 +417,7 @@ async function main() {
       body: JSON.stringify({ jsonrpc: "2.0", id: "2", method: "SendMessage", params: { message: { parts: [{ text: "hi" }] } } }),
     });
     assert.equal(wrongAuthResp.status, 401);
-    console.log("PASS 8/20: Inbound Agent Card 與 Bearer Token 401 拒絕");
+    pass("Inbound Agent Card 與 Bearer Token 401 拒絕");
 
     // 9. 雙向同步模式：OpenClaw SendMessage -> a2a_inbox_wait -> a2a_inbox_reply
     const waitPromise = client.callTool("a2a_inbox_wait", { timeout_ms: 4000 });
@@ -433,7 +447,7 @@ async function main() {
     const inboundSyncJson = await inboundSyncPromise;
     assert.equal(inboundSyncJson.result.status.state, "TASK_STATE_COMPLETED");
     assert.equal(inboundSyncJson.result.artifacts[0].parts[0].text, "Antigravity 收到，狀態正常！");
-    console.log("PASS 9/20: 雙向同步模式（SendMessage → wait → reply）");
+    pass("雙向同步模式（SendMessage → wait → reply）");
 
     // 10. 雙向非同步模式：returnImmediately -> inbox_list + reply -> GetTask
     const asyncSendJson = await fetch(`http://127.0.0.1:${inboundPort}/a2a/v1`, {
@@ -464,14 +478,18 @@ async function main() {
     }).then((r) => r.json());
     assert.equal(asyncGetJson.result.status.state, "TASK_STATE_COMPLETED");
     assert.equal(asyncGetJson.result.artifacts[0].parts[0].text, "非同步已完成");
-    console.log("PASS 10/20: 雙向非同步模式（returnImmediately → list/reply → GetTask）");
+    pass("雙向非同步模式（returnImmediately → list/reply → GetTask）");
 
-    // 11. a2a_generate_token（舊 Token 401、新 Token 通過、無明文洩漏）
-    const genRes = await client.callTool("a2a_generate_token");
+    // 11. a2a_generate_token：依 Peer 輪替 Inbound Token（舊 Token 401、新 Token 通過、無明文洩漏）
+    const genRes = await client.callTool("a2a_generate_token", { peer: "openclaw" });
     assert.equal(genRes.isError, false);
-    const savedAfterGen = JSON.parse(fs.readFileSync(tmpConfigPath, "utf8"));
-    const newToken = savedAfterGen.sharedToken;
+    const genLegacyRes = await client.callTool("a2a_generate_token", { peer: "legacy" });
+    assert.equal(genLegacyRes.isError, false);
+    const savedAfterGenMain = JSON.parse(fs.readFileSync(tmpConfigPath, "utf8"));
+    assert.equal(savedAfterGenMain.schemaVersion, 2);
+    const newToken = savedAfterGenMain.peers.openclaw.inboundToken;
     assert.ok(newToken && newToken !== INITIAL_TOKEN);
+    assert.equal(savedAfterGenMain.peers.openclaw.outboundToken, INITIAL_TOKEN, "輪替 Inbound 不可影響 Outbound Token");
     assert.equal(genRes.text.includes(newToken), false, "a2a_generate_token 不可洩漏新 Token 明文");
 
     const oldTokenResp = await fetch(`http://127.0.0.1:${inboundPort}/a2a/v1`, {
@@ -487,7 +505,7 @@ async function main() {
       body: JSON.stringify({ jsonrpc: "2.0", id: "new", method: "GetTask", params: { id: asyncTaskId } }),
     });
     assert.equal(newTokenResp.status, 200);
-    console.log("PASS 11/20: a2a_generate_token（舊 Token 401、新 Token 通過、無明文洩漏）");
+    pass("a2a_generate_token 依 Peer 輪替 Inbound Token（舊 Token 401、新 Token 通過、無明文洩漏）");
 
     // 12. 本機設定頁 GET /setup、GET /api/setup、POST /api/setup（含 CSRF 標頭）
     const htmlResp = await fetch(`http://127.0.0.1:${inboundPort}/setup`);
@@ -501,25 +519,31 @@ async function main() {
     });
     assert.equal(apiGetResp.status, 200);
     const apiGetJson = await apiGetResp.json();
-    assert.equal(apiGetJson.sharedToken, newToken);
+    assert.equal(apiGetJson.peers.find((p) => p.name === "openclaw").inboundToken, newToken);
 
-    const customToken = "custom_ui_token_1234567890_abcdef";
     const apiPostResp = await fetch(`http://127.0.0.1:${inboundPort}/api/setup`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-AGY-Setup-Token": csrfToken },
       body: JSON.stringify({
-        sharedToken: customToken,
-        peerUrl: "http://192.168.10.99:18789",
         agentName: "UpdatedAntigravity",
         inboundPort,
+        allowedCidrs: "10.0.0.0/8, 192.168.0.0/16",
       }),
     });
     assert.equal(apiPostResp.status, 200);
     const apiPostJson = await apiPostResp.json();
-    assert.equal(apiPostJson.sharedToken, customToken);
-    assert.equal(apiPostJson.peer.url, "http://192.168.10.99:18789");
     assert.equal(apiPostJson.inbound.agentName, "UpdatedAntigravity");
-    console.log("PASS 12/26: 本機設定頁 /setup 與 /api/setup");
+    assert.deepEqual(apiPostJson.inbound.allowedCidrs, ["10.0.0.0/8", "192.168.0.0/16"]);
+    assert.ok(Array.isArray(apiPostJson.securityWarnings));
+    assert.equal(JSON.stringify(apiPostJson).includes("sharedToken"), false);
+
+    const badCidrResp = await fetch(`http://127.0.0.1:${inboundPort}/api/setup`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-AGY-Setup-Token": csrfToken },
+      body: JSON.stringify({ allowedCidrs: "not-a-cidr" }),
+    });
+    assert.equal(badCidrResp.status, 400, "無效 CIDR 必須拒絕");
+    pass("本機設定頁 /setup 與 /api/setup（含來源白名單驗證）");
 
     // 13. 模擬 Antigravity 關閉 MCP stdin：子程序應自動退出（code 0）且立即釋放 Port
     const exitInfo = await client.closeStdinAndWaitExit(2000);
@@ -530,7 +554,7 @@ async function main() {
       probe.on("error", reject);
       probe.listen(inboundPort, "127.0.0.1", () => probe.close(resolve));
     });
-    console.log("PASS 13/20: stdin EOF 自動優雅關閉並釋放 Port");
+    pass("stdin EOF 自動優雅關閉並釋放 Port");
 
     // ===== 以下測試啟用 mock agy ACP 常駐自動即時回覆（第 14~16 項） =====
     const acpPort = await findFreePort();
@@ -545,7 +569,7 @@ async function main() {
       `import fs from "node:fs";
 import readline from "node:readline";
 const statsPath = ${JSON.stringify(mockAcpStatsPath)};
-const stats = { initCount: 0, newSessionCount: 0, promptCount: 0, configOptions: [], envDisabled: process.env.OPENCLAW_A2A_INBOUND_DISABLED, sessionIds: [] };
+const stats = { initCount: 0, newSessionCount: 0, promptCount: 0, configOptions: [], envDisabled: process.env.OPENCLAW_A2A_INBOUND_DISABLED, acpChild: process.env.AGY_A2A_ACP_CHILD, sessionIds: [] };
 function save() { fs.writeFileSync(statsPath, JSON.stringify(stats, null, 2)); }
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on("line", (line) => {
@@ -650,9 +674,10 @@ rl.on("line", (line) => {
 
       const stats1 = JSON.parse(fs.readFileSync(mockAcpStatsPath, "utf8"));
       assert.equal(stats1.envDisabled, "1", "ACP 子程序必須收到 OPENCLAW_A2A_INBOUND_DISABLED=1");
+      assert.equal(stats1.acpChild, "1", "ACP 子程序必須收到 AGY_A2A_ACP_CHILD=1");
       assert.ok(stats1.configOptions.some((o) => o.configId === "thought_level" && o.value === "low"));
       assert.ok(stats1.configOptions.some((o) => o.configId === "mode" && o.value === "auto"));
-      console.log("PASS 14/20: agy ACP 自動即時回覆與防遞迴環境變數");
+      pass("agy ACP 自動即時回覆與防遞迴環境變數");
 
       // 15. 同一 contextId 第二則訊息複用同一常駐 ACP 子程序與 sessionId
       const acpRes2 = await fetch(`http://127.0.0.1:${acpPort}/a2a/v1`, {
@@ -679,7 +704,7 @@ rl.on("line", (line) => {
       assert.equal(stats2.initCount, 1, "應複用同一常駐 ACP 子程序");
       assert.equal(stats2.newSessionCount, 1, "同一 contextId 應複用同一 sessionId");
       assert.equal(stats2.promptCount, 2);
-      console.log("PASS 15/20: agy ACP 常駐複用與多輪 session 延續");
+      pass("agy ACP 常駐複用與多輪 session 延續");
 
       // 16. /setup 與 /api/setup 支援讀寫 autoReply 與 blockingWaitMs
       const acpHtmlResp = await fetch(`http://127.0.0.1:${acpPort}/setup`);
@@ -699,21 +724,25 @@ rl.on("line", (line) => {
       assert.equal(acpApiPost.autoReply.effort, "medium");
       assert.equal(acpApiPost.autoReply.mode, "plan");
       assert.equal(acpApiPost.autoReply.timeoutSec, 90);
-      console.log("PASS 16/26: /setup 與 /api/setup 支援 autoReply 與 blockingWaitMs");
+      pass("/setup 與 /api/setup 支援 autoReply 與 blockingWaitMs");
 
       // 17. 多 Peer 獨立 Inbound Token 認證與 fromPeer 識別
       const HERMES_TEST_TOKEN = "hermes_independent_token_9988776655";
-      const addHermesRes = await acpClient.callTool("a2a_configure_peer", {
-        peer: "hermes",
-        url: `http://127.0.0.1:${mockOpenClaw.port}`,
-        rpc_path: "/",
-        token_env: "HERMES_A2A_TOKEN",
-        token: HERMES_TEST_TOKEN,
-        sync_shared_token: false,
-        set_default: false,
+      const addHermesResp = await fetch(`http://127.0.0.1:${acpPort}/api/peers`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-AGY-Setup-Token": acpCsrf },
+        body: JSON.stringify({
+          name: "hermes",
+          url: `http://127.0.0.1:${mockOpenClaw.port}`,
+          rpcPath: "/",
+          inboundToken: HERMES_TEST_TOKEN,
+          inboundTokenEnv: "HERMES_A2A_TOKEN",
+          outboundToken: "hermes_outbound_token_1122334455",
+        }),
       });
-      assert.equal(addHermesRes.isError, false);
-      assert.equal(addHermesRes.json.peer.isDefault, false);
+      assert.equal(addHermesResp.status, 200);
+      const addHermesJson = await addHermesResp.json();
+      assert.equal(addHermesJson.peers.find((p) => p.name === "hermes").isDefault, false);
 
       // Hermes 以專屬 Token 呼叫 Inbound 成功，且 fromPeer === "hermes"
       const hermesInboundRes = await fetch(`http://127.0.0.1:${acpPort}/a2a/v1`, {
@@ -743,10 +772,12 @@ rl.on("line", (line) => {
       });
       assert.equal(wrongResp.status, 401);
 
-      // 產生新 sharedToken 後，hermes 專屬 Token 不應被清空且仍可通過驗證
-      await acpClient.callTool("a2a_generate_token");
+      // 輪替 openclaw 的 Inbound Token 後，hermes 專屬 Token 不應受影響且仍可通過驗證
+      const rotateRes = await acpClient.callTool("a2a_generate_token", { peer: "openclaw" });
+      assert.equal(rotateRes.isError, false);
       const savedAfterGen = JSON.parse(fs.readFileSync(acpConfigPath, "utf8"));
-      assert.equal(savedAfterGen.peers.hermes.token, HERMES_TEST_TOKEN, "a2a_generate_token 不得清空獨立 peer token");
+      assert.equal(savedAfterGen.peers.hermes.inboundToken, HERMES_TEST_TOKEN, "輪替其他 Peer 不得影響 hermes 的 Inbound Token");
+      assert.notEqual(savedAfterGen.peers.openclaw.inboundToken, ACP_TOKEN);
 
       const hermesStillOk = await fetch(`http://127.0.0.1:${acpPort}/a2a/v1`, {
         method: "POST",
@@ -754,7 +785,7 @@ rl.on("line", (line) => {
         body: JSON.stringify({ jsonrpc: "2.0", id: "hermes-in-2", method: "GetTask", params: { id: hermesTask.id } }),
       });
       assert.equal(hermesStillOk.status, 200);
-      console.log("PASS 17/20: 多 Peer 獨立 Inbound Token 認證與 fromPeer 識別");
+      pass("多 Peer 獨立 Inbound Token 認證與 fromPeer 識別");
 
       // 18. Web 管理控制台多 Peer CRUD API（GET / 導向、新增、測試、產生 Token、刪除）
       const rootResp = await fetch(`http://127.0.0.1:${acpPort}/`, { redirect: "manual" });
@@ -777,13 +808,13 @@ rl.on("line", (line) => {
           url: `http://127.0.0.1:${mockOpenClaw.port}`,
           rpcPath: "/",
           cardPath: "/.well-known/agent-card.json",
-          useSharedToken: false,
-          tokenEnv: "HERMES2_A2A_TOKEN",
-          token: genPeerTokJson.token,
+          inboundToken: genPeerTokJson.token,
+          inboundTokenEnv: "HERMES2_A2A_TOKEN",
+          outboundToken: "hermes2_outbound_token_000111",
           description: "Web UI 測試新增",
         }),
       }).then((r) => r.json());
-      assert.ok(createPeerResp.peers.some((p) => p.name === "hermes2" && !p.useSharedToken));
+      assert.ok(createPeerResp.peers.some((p) => p.name === "hermes2" && p.inboundToken === genPeerTokJson.token));
       assert.ok(Array.isArray(createPeerResp.localAddresses));
 
       const testPeerResp = await fetch(`http://127.0.0.1:${acpPort}/api/peers/hermes2/test`, {
@@ -799,7 +830,7 @@ rl.on("line", (line) => {
       }).then((r) => r.json());
       assert.equal(delPeerResp.peers.some((p) => p.name === "hermes2"), false);
       assert.equal(delPeerResp.peers.some((p) => p.name === "openclaw"), true);
-      console.log("PASS 18/26: Web 管理控制台多 Peer CRUD API 與 / 導向");
+      pass("Web 管理控制台多 Peer CRUD API 與 / 導向");
 
       // 19. MCP App 資源宣告與工具 _meta 驗證
       const resListResp = await acpClient.send("resources/list", {});
@@ -819,13 +850,13 @@ rl.on("line", (line) => {
 
       const stateTool = acpToolsResp.result.tools.find((t) => t.name === "a2a_app_state");
       assert.deepEqual(stateTool._meta.ui.visibility, ["app"]);
-      console.log("PASS 19/20: MCP App 資源與輔助側邊欄 entrypoints 驗證");
+      pass("MCP App 資源與輔助側邊欄 entrypoints 驗證");
 
       // 20. a2a_dashboard、a2a_app_ping_peer 與 Outbound 紀錄驗證（無 Token 明文）
       const dashCallResp = await acpClient.send("tools/call", { name: "a2a_dashboard", arguments: {} });
       const dashSc = dashCallResp.result.structuredContent;
       assert.ok(dashSc, "a2a_dashboard 必須回傳 structuredContent");
-      assert.equal(dashSc.version, "1.4.0");
+      assert.equal(dashSc.version, "1.5.0");
       assert.ok(Array.isArray(dashSc.messages) && dashSc.messages.length >= 2);
       assert.equal(JSON.stringify(dashSc).includes(ACP_TOKEN), false, "看板快照絕不可包含 Token 明文");
 
@@ -840,7 +871,7 @@ rl.on("line", (line) => {
       });
       const outMsgs = appSendResp.result.structuredContent.snapshot.messages.filter((m) => m.direction === "outbound");
       assert.ok(outMsgs.some((m) => m.text === "看板發送測試"), "a2a_app_send 必須寫入 outbound 紀錄");
-      console.log("PASS 20/26: a2a_dashboard、a2a_app_ping_peer 與 Outbound 紀錄");
+      pass("a2a_dashboard、a2a_app_ping_peer 與 Outbound 紀錄");
 
       // 21. DNS Rebinding（非本機 Host Header）與安全回應標頭驗證
       assert.equal(acpHtmlResp.headers.get("x-frame-options"), "DENY");
@@ -859,7 +890,7 @@ rl.on("line", (line) => {
         headers: { Host: "evil.rebind.example", "X-AGY-Setup-Token": acpCsrf },
       });
       assert.equal(rebindApi.status, 403, "DNS Rebinding /api/setup 必須被拒絕");
-      console.log("PASS 21/26: DNS Rebinding Host 驗證與安全標頭");
+      pass("DNS Rebinding Host 驗證與安全標頭");
 
       // 22. CSRF 防護（缺少 Token / 跨站 Origin / 非 JSON Content-Type）
       const noCsrfResp = await fetch(`http://127.0.0.1:${acpPort}/api/setup`);
@@ -882,7 +913,7 @@ rl.on("line", (line) => {
         body: JSON.stringify({ agentName: "Hack" }),
       });
       assert.equal(badTypeResp.status, 415, "非 application/json POST 必須回 415");
-      console.log("PASS 22/26: CSRF 防護（Token / Origin / Content-Type）");
+      pass("CSRF 防護（Token / Origin / Content-Type）");
 
       // 23. Web API 禁止修改 agyPath + 預設拒絕將 agyPath 指向 Node 腳本
       const changeAgyPathResp = await fetch(`http://127.0.0.1:${acpPort}/api/setup`, {
@@ -898,19 +929,19 @@ rl.on("line", (line) => {
       const guardedClient = new AgyAcpClient();
       assert.throws(() => guardedClient._buildSpawnSpec({ agyPath: mockAcpPath }), /禁止/);
       if (prevAllow !== undefined) process.env.AGY_A2A_ALLOW_SCRIPT_ACP = prevAllow;
-      console.log("PASS 23/26: 禁止 Web API 修改 agyPath 與腳本執行防護");
+      pass("禁止 Web API 修改 agyPath 與腳本執行防護");
 
       // 24. 多 Peer 任務與 ACP Session 隔離驗證
       const crossGet = await fetch(`http://127.0.0.1:${acpPort}/a2a/v1`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${savedAfterGen.sharedToken}` },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${savedAfterGen.peers.openclaw.inboundToken}` },
         body: JSON.stringify({ jsonrpc: "2.0", id: "cross-get", method: "GetTask", params: { id: hermesTask.id } }),
       }).then((r) => r.json());
       assert.equal(crossGet.error?.code, -32004, "不同 Peer 不可讀取他方任務");
 
       const crossCancel = await fetch(`http://127.0.0.1:${acpPort}/a2a/v1`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${savedAfterGen.sharedToken}` },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${savedAfterGen.peers.openclaw.inboundToken}` },
         body: JSON.stringify({ jsonrpc: "2.0", id: "cross-cancel", method: "CancelTask", params: { id: hermesTask.id } }),
       }).then((r) => r.json());
       assert.equal(crossCancel.error?.code, -32004, "不同 Peer 不可取消他方任務");
@@ -936,7 +967,7 @@ rl.on("line", (line) => {
       );
       const statsIso = JSON.parse(fs.readFileSync(mockAcpStatsPath, "utf8"));
       assert.ok(statsIso.newSessionCount >= 3, "應為 openclaw、hermes(自動ctx)、hermes(同名ctx) 各自建立獨立 ACP session");
-      console.log("PASS 24/26: 多 Peer 任務歸屬與 ACP Session 隔離");
+      pass("多 Peer 任務歸屬與 ACP Session 隔離");
 
       // 25. SSRF 防護（封鎖雲端 metadata 位址與非 http/https 協定）
       const ssrfMetaResp = await fetch(`http://127.0.0.1:${acpPort}/api/peers`, {
@@ -952,7 +983,7 @@ rl.on("line", (line) => {
         body: JSON.stringify({ name: "badfile", url: "file:///etc/passwd" }),
       });
       assert.equal(ssrfFileResp.status, 400, "file:// 協定必須被封鎖");
-      console.log("PASS 25/26: SSRF URL 驗證防護");
+      pass("SSRF URL 驗證防護");
     } finally {
       await acpClient.closeStdinAndWaitExit(2000).catch(() => acpClient.close());
     }
@@ -989,12 +1020,350 @@ rl.on("line", (line) => {
         body: JSON.stringify({ jsonrpc: "2.0", id: "rl-limit", method: "GetTask", params: { id: "x" } }),
       });
       assert.equal(throttledRes.status, 429, "超過失敗上限必須回傳 429 Too Many Requests");
-      console.log("PASS 26/26: Inbound 401 認證失敗速率限制（429）");
+      pass("Inbound 401 認證失敗速率限制（429）");
     } finally {
       await rlClient.closeStdinAndWaitExit(2000).catch(() => rlClient.close());
     }
 
-    console.log("\n全部 26 項 AGY A2A + 安全防護回歸測試通過！");
+    // ===== 以下為第二輪安全強化（P0～P2）與自動遷移測試 =====
+    const { migrateConfigObject, migrateInboxObject } = await import("./migrate.mjs");
+    const security = await import("./security.mjs");
+
+    // 27. 設定與收件匣遷移純函式
+    const v1Sample = {
+      defaultPeer: "openclaw",
+      sharedTokenEnv: "A2A_ANTIGRAVITY_TOKEN",
+      sharedToken: "legacy_shared_token_abcdef123456",
+      inbound: { port: 9999, host: "0.0.0.0" },
+      autoReply: { enabled: true, agyPath: "", effort: "low" },
+      peers: {
+        openclaw: { url: "http://192.0.2.10:18789", rpcPath: "/a2a/v1", tokenEnv: "A2A_ANTIGRAVITY_TOKEN", token: "" },
+        hermes: { url: "http://192.0.2.20:9900", rpcPath: "/", tokenEnv: "HERMES_A2A_TOKEN", token: "hermes_file_token_778899" },
+        envonly: { url: "http://192.0.2.30:9900", tokenEnv: "ENVONLY_TOKEN", token: "" },
+        "bad name!": { url: "http://192.0.2.50:1" },
+      },
+    };
+    Object.defineProperty(v1Sample.peers, "__proto__", {
+      value: { url: "http://192.0.2.40:1" },
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+
+    const m1 = migrateConfigObject(v1Sample);
+    assert.equal(m1.changed, true);
+    assert.equal(m1.fromVersion, 1);
+    assert.equal(m1.config.schemaVersion, 2);
+    assert.equal("sharedToken" in m1.config, false);
+    assert.equal(m1.config.peers.openclaw.inboundToken, "legacy_shared_token_abcdef123456");
+    assert.equal(m1.config.peers.openclaw.outboundToken, "legacy_shared_token_abcdef123456");
+    assert.equal(m1.config.peers.openclaw.inboundTokenEnv, "A2A_ANTIGRAVITY_TOKEN");
+    assert.equal(m1.config.peers.hermes.inboundToken, "hermes_file_token_778899");
+    assert.equal(m1.config.peers.hermes.inboundTokenEnv, "HERMES_A2A_TOKEN");
+    assert.equal(m1.config.peers.envonly.inboundToken, "");
+    assert.equal(m1.config.peers.envonly.outboundTokenEnv, "ENVONLY_TOKEN");
+    assert.equal(Object.prototype.hasOwnProperty.call(m1.config.peers, "__proto__"), false);
+    assert.equal(m1.config.peers["bad name!"], undefined);
+    assert.deepEqual(m1.config.inbound.allowedCidrs, [...security.DEFAULT_ALLOWED_CIDRS]);
+    assert.equal(m1.peerReports.find((r) => r.name === "openclaw").mode, "legacy-shared");
+    assert.equal(JSON.stringify(m1.notes).includes("legacy_shared_token"), false, "遷移說明不可包含 Token 明文");
+    assert.equal(JSON.stringify(m1.peerReports).includes("hermes_file_token"), false, "遷移報告不可包含 Token 明文");
+    const m2 = migrateConfigObject(m1.config);
+    assert.equal(m2.changed, false);
+    assert.deepEqual(m2.config, m1.config);
+
+    const inboxV1 = {
+      tasks: [
+        { id: "t1", contextId: "ctx-a", fromPeer: "openclaw", state: "TASK_STATE_COMPLETED" },
+        { id: "t2", contextId: "ctx-b", state: "TASK_STATE_COMPLETED" },
+        { id: "t3", contextId: "ctx-c", fromPeer: "hermes", state: "TASK_STATE_COMPLETED" },
+      ],
+      contextMap: { "ctx-a": "sess-a", "ctx-b": "sess-b", "hermes:ctx-c": "sess-c", orphan: "sess-x" },
+    };
+    const mi = migrateInboxObject(inboxV1);
+    assert.equal(mi.inbox.schemaVersion, 2);
+    assert.equal(mi.inbox.tasks.find((t) => t.id === "t2").fromPeer, "legacy:unknown");
+    assert.deepEqual(mi.inbox.contextMap, { "openclaw:ctx-a": "sess-a", "hermes:ctx-c": "sess-c" });
+    assert.equal(migrateInboxObject(mi.inbox).changed, false);
+    pass("設定與收件匣遷移純函式（v1 → v2、可重複執行、無 Token 明文）");
+
+    // 28. 檔案遷移：伺服器啟動自動遷移（含備份）＋ CLI 預覽 / 實際遷移 / 重複執行
+    const mainCfgAfter = JSON.parse(fs.readFileSync(tmpConfigPath, "utf8"));
+    assert.equal(mainCfgAfter.schemaVersion, 2, "伺服器啟動時必須自動遷移 peers.json");
+    const autoBackups = fs.readdirSync(tmpDir).filter((f) => f.startsWith("peers.json.v1.bak-"));
+    assert.ok(autoBackups.length >= 1, "自動遷移必須建立備份檔");
+    assert.ok(
+      fs.readFileSync(path.join(tmpDir, autoBackups[0]), "utf8").includes(INITIAL_TOKEN),
+      "備份檔需保留原始內容"
+    );
+
+    const cliDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-a2a-migrate-cli-"));
+    const cliCfg = path.join(cliDir, "peers.json");
+    const cliInbox = path.join(cliDir, "inbox.json");
+    fs.writeFileSync(cliCfg, JSON.stringify(v1Sample, null, 2));
+    fs.writeFileSync(cliInbox, JSON.stringify(inboxV1, null, 2));
+    const migrateScript = path.join(__dirname, "migrate.mjs");
+    const cliSecrets = ["legacy_shared_token_abcdef123456", "hermes_file_token_778899"];
+
+    const dry = spawnSync(process.execPath, [migrateScript, "--config", cliCfg, "--inbox", cliInbox, "--dry-run"], { encoding: "utf8" });
+    assert.equal(dry.status, 0, dry.stderr);
+    assert.ok(dry.stdout.includes("預覽"));
+    assert.equal(JSON.parse(fs.readFileSync(cliCfg, "utf8")).schemaVersion, undefined, "--dry-run 不可寫入檔案");
+    for (const secret of cliSecrets) {
+      assert.equal(dry.stdout.includes(secret) || dry.stderr.includes(secret), false, "CLI 輸出不可包含 Token 明文");
+    }
+
+    const real = spawnSync(process.execPath, [migrateScript, "--config", cliCfg, "--inbox", cliInbox], { encoding: "utf8" });
+    assert.equal(real.status, 0, real.stderr);
+    assert.equal(JSON.parse(fs.readFileSync(cliCfg, "utf8")).schemaVersion, 2);
+    assert.equal(JSON.parse(fs.readFileSync(cliInbox, "utf8")).schemaVersion, 2);
+    const cliFiles = fs.readdirSync(cliDir);
+    assert.ok(cliFiles.some((f) => f.startsWith("peers.json.v1.bak-")));
+    assert.ok(cliFiles.some((f) => f.startsWith("inbox.json.v1.bak-")));
+    assert.equal(cliFiles.some((f) => f.endsWith(".tmp") || f.endsWith(".lock")), false, "不可殘留暫存檔或鎖定檔");
+    for (const secret of cliSecrets) {
+      assert.equal(real.stdout.includes(secret) || real.stderr.includes(secret), false, "CLI 輸出不可包含 Token 明文");
+    }
+
+    const again = spawnSync(process.execPath, [migrateScript, "--config", cliCfg, "--inbox", cliInbox], { encoding: "utf8" });
+    assert.equal(again.status, 0, again.stderr);
+    assert.ok(again.stdout.includes("無需遷移"));
+    fs.rmSync(cliDir, { recursive: true, force: true });
+    pass("自動遷移備份、CLI 預覽 / 遷移 / 重複執行與無殘留暫存檔");
+
+    // 29. 安全工具模組
+    assert.equal(security.ipInCidrs("100.83.1.2", security.DEFAULT_ALLOWED_CIDRS), true);
+    assert.equal(security.ipInCidrs("::ffff:192.168.1.5", security.DEFAULT_ALLOWED_CIDRS), true);
+    assert.equal(security.ipInCidrs("8.8.8.8", security.DEFAULT_ALLOWED_CIDRS), false);
+    assert.equal(security.normalizeIp("::ffff:a9fe:a9fe").address, "169.254.169.254");
+    for (const bad of [
+      "http://169.254.169.254/latest",
+      "http://[::ffff:169.254.169.254]/",
+      "http://169.254.10.10:80",
+      "http://metadata.google.internal/",
+      "file:///etc/passwd",
+      "http://user:pw@192.0.2.10/",
+    ]) {
+      assert.throws(() => security.checkOutboundUrlSyntax(bad), Error, `必須封鎖：${bad}`);
+    }
+    assert.equal(security.checkOutboundUrlSyntax("http://192.168.1.10:9999/"), "http://192.168.1.10:9999");
+    await assert.rejects(
+      security.assertOutboundUrlAllowed("http://evil.example:80", {
+        lookup: async () => [{ address: "169.254.169.254", family: 4 }],
+      }),
+      /受封鎖位址/
+    );
+    assert.equal(
+      await security.assertOutboundUrlAllowed("http://agent.lan:80", {
+        lookup: async () => [{ address: "192.168.1.20", family: 4 }],
+      }),
+      "http://agent.lan"
+    );
+    assert.throws(
+      () => security.validateToolArgs({ type: "object", properties: { a: { type: "string" } }, additionalProperties: false }, { a: "x", b: 1 }),
+      /不允許的參數/
+    );
+    assert.throws(
+      () => security.validateToolArgs({ type: "object", properties: { a: { type: "number" } }, required: ["a"], additionalProperties: false }, { a: "1" }),
+      /必須為數字/
+    );
+    const lockFile = path.join(tmpDir, "lock_test.json");
+    const nested = security.withFileLockSync(lockFile, () =>
+      security.withFileLockSync(lockFile, () => {
+        security.atomicWriteFileSync(lockFile, "{\"ok\":true}\n");
+        return 42;
+      })
+    );
+    assert.equal(nested, 42);
+    assert.equal(JSON.parse(fs.readFileSync(lockFile, "utf8")).ok, true);
+    assert.equal(fs.readdirSync(tmpDir).some((f) => f.startsWith("lock_test.json.")), false, "不可殘留鎖定檔或暫存檔");
+    const exposure = security.analyzeNetworkExposure({
+      host: "0.0.0.0",
+      allowedCidrs: [],
+      interfaces: {
+        eth0: [{ address: "203.0.113.5", family: "IPv4", internal: false }],
+        tailscale0: [{ address: "100.83.1.2", family: "IPv4", internal: false }],
+      },
+    });
+    const exposureCodes = exposure.map((w) => w.code);
+    for (const code of ["BIND_ALL_INTERFACES", "PUBLIC_INTERFACE_EXPOSED", "NO_SOURCE_ALLOWLIST"]) {
+      assert.ok(exposureCodes.includes(code), `應產生 ${code} 警示`);
+    }
+    const broadWarn = security.analyzeNetworkExposure({ host: "100.83.1.2", allowedCidrs: ["0.0.0.0/0"], interfaces: {} });
+    assert.ok(broadWarn.some((w) => w.code === "ALLOWLIST_INCLUDES_PUBLIC"));
+    assert.equal(broadWarn.some((w) => w.code === "BIND_ALL_INTERFACES"), false);
+    pass("安全工具：CIDR、SSRF（含 DNS 解析）、參數驗證、原子寫入／可重入鎖與網路曝露分析");
+
+    // ===== v2 原生設定：獨立收發 Token、Peer 白名單、流量限制 =====
+    const secPort = await findFreePort();
+    const secConfigPath = path.join(tmpDir, "peers_sec.json");
+    const secInboxPath = path.join(tmpDir, "inbox_sec.json");
+    const ALPHA_IN = "alpha_inbound_token_aaaa1111bbbb2222";
+    const BETA_IN = "beta_inbound_token_cccc3333dddd4444";
+    const GAMMA_IN = "gamma_inbound_token_eeee5555ffff6666";
+    const DUP_TOKEN = "dup_token_shared_by_two_peers_0000";
+    const mockBase = `http://127.0.0.1:${mockOpenClaw.port}`;
+    fs.writeFileSync(
+      secConfigPath,
+      JSON.stringify({
+        schemaVersion: 2,
+        defaultPeer: "alpha",
+        inbound: {
+          enabled: true,
+          host: "127.0.0.1",
+          port: secPort,
+          agentName: "SecTest",
+          blockingWaitMs: 0,
+          maxPendingTasks: 3,
+          maxMessageChars: 50,
+          peerRateLimitPerMin: 100,
+        },
+        autoReply: { enabled: false },
+        peers: {
+          alpha: { url: mockBase, rpcPath: "/a2a/v1", inboundToken: ALPHA_IN, outboundToken: INITIAL_TOKEN },
+          beta: { url: mockBase, inboundToken: BETA_IN, outboundToken: "beta_outbound_only", allowedCidrs: ["10.0.0.0/8"] },
+          gamma: { url: mockBase, inboundToken: GAMMA_IN, outboundToken: "gamma_out", rateLimitPerMin: 1 },
+          delta: { url: mockBase, inboundToken: DUP_TOKEN, outboundToken: DUP_TOKEN },
+          epsilon: { url: mockBase, inboundToken: DUP_TOKEN, outboundToken: "eps_out" },
+          redir: { url: mockBase, cardPath: "/redirect-card", inboundToken: "redir_in_token_123456", outboundToken: "redir_out" },
+        },
+      }, null, 2)
+    );
+
+    const secClient = createMcpClient(secConfigPath, secInboxPath, secPort);
+    const sendInbound = (token, text, extraMessage = {}) =>
+      fetch(`http://127.0.0.1:${secPort}/a2a/v1`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: `m-${Math.random().toString(36).slice(2)}`,
+          method: "SendMessage",
+          params: {
+            message: { role: "ROLE_USER", parts: [{ text }], ...extraMessage },
+            configuration: { returnImmediately: true },
+          },
+        }),
+      });
+
+    try {
+      await waitForHealth(secPort);
+
+      // 30. H4：獨立收發 Token 與 Peer 專屬來源白名單
+      const authBefore = mockOpenClaw.receivedAuthHeaders.length;
+      const alphaSend = await secClient.callTool("a2a_send_message", { peer: "alpha", text: "hi alpha" });
+      assert.equal(alphaSend.isError, false, alphaSend.text);
+      assert.equal(mockOpenClaw.receivedAuthHeaders[authBefore].auth, `Bearer ${INITIAL_TOKEN}`, "Outbound 必須使用 alpha 的 Outbound Token");
+      const alphaIn = await sendInbound(ALPHA_IN, "alpha in");
+      assert.equal(alphaIn.status, 200);
+      const alphaTaskId = (await alphaIn.json()).result.id;
+      const reverseUse = await sendInbound(INITIAL_TOKEN, "should fail");
+      assert.equal(reverseUse.status, 401, "Outbound Token 不可用來呼叫本機（收發分離）");
+      const betaFromLoopback = await sendInbound(BETA_IN, "beta");
+      assert.equal(betaFromLoopback.status, 403, "Peer 專屬白名單不允許的來源必須回 403");
+      pass("H4 獨立收發 Token 與 Peer 專屬來源白名單");
+
+      // 31. H1：使用 url 參數覆寫目標時，不可附帶任何已儲存的 Token
+      const beforeOverride = mockOpenClaw.receivedAuthHeaders.length;
+      const overrideRes = await secClient.callTool("a2a_send_message", { peer: "alpha", url: mockBase, text: "override" });
+      assert.equal(overrideRes.isError, true, "未帶 Token 的覆寫請求應被遠端拒絕");
+      assert.equal(mockOpenClaw.receivedAuthHeaders.length, beforeOverride + 1);
+      assert.equal(mockOpenClaw.receivedAuthHeaders[beforeOverride].auth, "", "url 覆寫時絕不可送出已儲存的 Token");
+      pass("H1 url 覆寫不外洩已儲存的 Token");
+
+      // 32. M6 + H3：工具參數 schema 驗證與敏感設定禁止透過 MCP 修改
+      const extraArg = await secClient.send("tools/call", {
+        name: "a2a_app_send",
+        arguments: { peer: "alpha", text: "x", url: "http://127.0.0.1:1" },
+      });
+      assert.equal(extraArg.result.isError, true);
+      assert.ok(extraArg.result.content[0].text.includes("不允許的參數"));
+      for (const forbidden of [
+        { auto_reply_sandbox: false },
+        { auto_reply_workspace: "C:\\" },
+        { auto_reply_mode: "accept-edits" },
+        { inbound_host: "0.0.0.0" },
+        { token: "x" },
+        { inbound_token_env: "PATH" },
+        { outbound_token_env: "GITHUB_TOKEN" },
+      ]) {
+        const r = await secClient.callTool("a2a_configure_peer", { peer: "alpha", ...forbidden });
+        assert.equal(r.isError, true, `必須拒絕敏感參數：${Object.keys(forbidden)[0]}`);
+      }
+      const enableAr = await secClient.callTool("a2a_configure_peer", { peer: "alpha", auto_reply_enabled: true });
+      assert.equal(enableAr.isError, true, "MCP 不可啟用 ACP 自動回覆");
+      const disableAr = await secClient.callTool("a2a_configure_peer", { peer: "alpha", auto_reply_enabled: false });
+      assert.equal(disableAr.isError, false, disableAr.text);
+      const moveEps = await secClient.callTool("a2a_configure_peer", { peer: "epsilon", url: "http://127.0.0.1:1" });
+      assert.equal(moveEps.isError, false, moveEps.text);
+      assert.ok(moveEps.json.notes.some((n) => n.includes("Outbound Token")));
+      const secCfgAfterMove = JSON.parse(fs.readFileSync(secConfigPath, "utf8"));
+      assert.equal(secCfgAfterMove.peers.epsilon.outboundToken, "", "變更目標主機必須清除 Outbound Token");
+      assert.equal(secCfgAfterMove.peers.alpha.outboundToken, INITIAL_TOKEN, "其他 Peer 不受影響");
+      pass("M6 參數白名單與 H3 敏感設定保護（含變更主機清除 Outbound Token）");
+
+      // 33. M2 + M3：訊息長度上限、Peer 請求頻率上限、待處理任務上限與重複 taskId
+      const tooLong = await sendInbound(ALPHA_IN, "x".repeat(51));
+      assert.equal((await tooLong.json()).error?.code, -32602, "超過長度上限必須拒絕");
+      const gamma1 = await sendInbound(GAMMA_IN, "gamma 1");
+      assert.equal(gamma1.status, 200);
+      const gamma2 = await sendInbound(GAMMA_IN, "gamma 2");
+      assert.equal(gamma2.status, 429);
+      assert.ok((await gamma2.json()).error.message.includes("頻率"));
+      const alpha2 = await sendInbound(ALPHA_IN, "alpha 2");
+      assert.equal(alpha2.status, 200, "待處理 2 筆時仍可再收 1 筆");
+      const alpha3 = await sendInbound(ALPHA_IN, "alpha 3");
+      assert.equal(alpha3.status, 429, "待處理任務達上限必須回 429");
+      assert.ok((await alpha3.json()).error.message.includes("待處理"));
+      const dupTask = await sendInbound(ALPHA_IN, "dup", { taskId: alphaTaskId });
+      assert.equal((await dupTask.json()).error?.code, -32602, "重複的 taskId 必須拒絕");
+      pass("M2 訊息長度上限與 M3 Peer 頻率／待處理任務上限");
+
+      // 34. Token 衛生警示與 M5 Agent Card 重導向防護
+      const secStatus = await secClient.callTool("a2a_server_status");
+      const warnCodes = secStatus.json.securityWarnings.map((w) => w.code);
+      assert.ok(warnCodes.includes("DUPLICATE_INBOUND_TOKEN"), JSON.stringify(warnCodes));
+      assert.ok(warnCodes.includes("SAME_TOKEN_BOTH_DIRECTIONS"), JSON.stringify(warnCodes));
+      assert.equal(JSON.stringify(secStatus.json).includes(DUP_TOKEN), false, "狀態輸出不可含 Token 明文");
+      const listRes = await secClient.callTool("a2a_list_peers");
+      for (const secret of [ALPHA_IN, BETA_IN, GAMMA_IN, DUP_TOKEN, INITIAL_TOKEN]) {
+        assert.equal(listRes.text.includes(secret), false, "a2a_list_peers 不可含 Token 明文");
+      }
+      const redirRes = await secClient.callTool("a2a_discover", { peer: "redir" });
+      assert.equal(redirRes.isError, true);
+      assert.ok(redirRes.text.includes("重導向"), redirRes.text);
+      pass("Token 衛生警示與 M5 Agent Card 重導向防護");
+    } finally {
+      await secClient.closeStdinAndWaitExit(2000).catch(() => secClient.close());
+    }
+
+    // 35. H2：ACP 子程序模式不提供任何 MCP 工具與資源
+    const childClient = createMcpClient(secConfigPath, secInboxPath, await findFreePort(), {
+      OPENCLAW_A2A_INBOUND_DISABLED: "1",
+    });
+    try {
+      const childInit = await childClient.send("initialize", {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "child-test", version: "0" },
+      });
+      assert.ok(childInit.result);
+      const childTools = await childClient.send("tools/list", {});
+      assert.deepEqual(childTools.result.tools, [], "ACP 子程序模式不可列出任何工具");
+      const childCall = await childClient.send("tools/call", {
+        name: "a2a_configure_peer",
+        arguments: { peer: "alpha", auto_reply_sandbox: false },
+      });
+      assert.equal(childCall.error?.code, -32601);
+      const childRes = await childClient.send("resources/list", {});
+      assert.deepEqual(childRes.result.resources, []);
+    } finally {
+      childClient.close();
+    }
+    pass("H2 ACP 子程序模式不提供任何工具與資源");
+
+    assert.equal(passCount, TOTAL_TESTS, `預期 ${TOTAL_TESTS} 項測試，實際通過 ${passCount} 項`);
+    console.log(`\n全部 ${TOTAL_TESTS} 項 AGY A2A 端到端、安全防護與遷移測試通過！`);
   } finally {
     client.close();
     mockOpenClaw.server.close();

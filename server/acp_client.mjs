@@ -33,6 +33,8 @@ export class AgyAcpClient {
     this.activeTaskSessions = new Map(); // taskId -> sessionId
     this.activeSignature = "";
     this.closed = false;
+    this.activePrompts = 0;
+    this.promptWaiters = [];
   }
 
   isRunning() {
@@ -130,7 +132,7 @@ export class AgyAcpClient {
 
       const child = spawn(command, args, {
         cwd,
-        env: { ...process.env, OPENCLAW_A2A_INBOUND_DISABLED: "1" },
+        env: { ...process.env, OPENCLAW_A2A_INBOUND_DISABLED: "1", AGY_A2A_ACP_CHILD: "1" },
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
       });
@@ -371,11 +373,49 @@ export class AgyAcpClient {
     return current;
   }
 
+  /**
+   * 取得全域 ACP 並行上限（設定檔 maxConcurrency > 環境變數 AGY_A2A_ACP_CONCURRENCY > 預設 2）。
+   */
+  _concurrencyLimit(cfg) {
+    const fromCfg = Number(cfg && cfg.maxConcurrency);
+    if (Number.isInteger(fromCfg) && fromCfg > 0) return fromCfg;
+    const fromEnv = Number(process.env.AGY_A2A_ACP_CONCURRENCY);
+    if (Number.isInteger(fromEnv) && fromEnv > 0) return fromEnv;
+    return 2;
+  }
+
+  async _acquireSlot(limit) {
+    if (this.activePrompts < limit) {
+      this.activePrompts++;
+      return;
+    }
+    // 由 _releaseSlot 直接移交名額，避免競爭時超過上限
+    await new Promise((resolve) => this.promptWaiters.push(resolve));
+  }
+
+  _releaseSlot() {
+    const next = this.promptWaiters.shift();
+    if (next) next();
+    else this.activePrompts = Math.max(0, this.activePrompts - 1);
+  }
+
   async _runPrompt({ contextId, taskId, text, persistedSessionId, fromPeer, config }) {
     if (this.closed) {
       throw new Error("ACP Client 已關閉");
     }
 
+    await this._acquireSlot(this._concurrencyLimit(config));
+    try {
+      if (this.closed) {
+        throw new Error("ACP Client 已關閉");
+      }
+      return await this._runPromptInner({ contextId, taskId, text, persistedSessionId, fromPeer, config });
+    } finally {
+      this._releaseSlot();
+    }
+  }
+
+  async _runPromptInner({ contextId, taskId, text, persistedSessionId, fromPeer, config }) {
     await this.ensureStarted(config);
     const sessionId = await this.ensureSession(contextId, persistedSessionId, config);
 
@@ -443,6 +483,12 @@ export class AgyAcpClient {
    */
   close() {
     this.closed = true;
+    const waiters = this.promptWaiters;
+    this.promptWaiters = [];
+    this.activePrompts = 0;
+    for (const resolve of waiters) {
+      try { resolve(); } catch {}
+    }
     this._killChildOnly();
     this._resetState("closed");
   }
