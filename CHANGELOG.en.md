@@ -8,6 +8,34 @@
 
 ---
 
+## [v1.8.0] - 2026-12-12
+
+### High-Severity Fixes (H1–H3)
+- **H1 Prevent ACP-triggered server crashes**: Added `.catch(() => {})` on `current.finally(...)` in `prompt()` and `child.stdin.on("error", () => {})` in `acp_client.mjs`, fixing crashes on ACP timeout, child exit, and missing `agy` binary.
+- **H2 ACP prompt boundary, env allowlist & safe defaults**:
+  - `buildUntrustedPrompt()` uses a random 16-hex nonce tag (`<untrusted_a2a_message_<nonce>>`) and escapes embedded `<untrusted_a2a_message` / `</untrusted_a2a_message` sequences to prevent prompt boundary breakout.
+  - `_buildChildEnv()` switched to a strict allowlist (excluding all non-essential and sensitive variables).
+  - Defaults to an isolated temp workspace (`os.tmpdir()/agy-a2a-acp-workspace`, `0o700`) instead of the server's `process.cwd()`.
+  - New configs default to `autoReply.enabled: false` and `autoReply.mode: "plan"` (existing configs are preserved). Note: exact `--sandbox` confinement depends on the installed `agy` CLI version.
+- **H3 Working task TTL expiry**: Added `inbound.taskTtlSec` (default `600s`), expiring stale `TASK_STATE_WORKING` tasks before `SendMessage` quota checks, every 60s, and cleaning up orphaned working tasks on startup.
+
+### Medium-Severity Fixes (M1–M12)
+- **M1 Local `/setup` access key & `HttpOnly` session**: Generates a 256-bit key in `peers.json.setup-key` (`0o600`); locked `GET /setup` omits `SETUP_CSRF_TOKEN` and `/api/*` returns `401` until unlocked via `?key=` or `POST /api/setup-unlock` (blocking `ssh -R` / `socat` forwarding access to tokens). The sidebar dashboard (`visibility: ["app"]`) provides one-click unlock without exposing the key to the LLM.
+- **M2–M5 A2A v1.0 conformance**:
+  - `SendMessage` (v1.0) wraps its response in `{ task: ... }` (legacy `message/send` unchanged) and supports follow-up messages on non-terminal tasks (keeping last 20 `history` entries).
+  - Agent Card now includes required `supportedInterfaces` (`JSONRPC` / `1.0`).
+  - Standardized error codes: `TaskNotFoundError` (`-32001`), `TaskNotCancelableError` (`-32002`), `UnsupportedOperationError` (`-32004`); HTTP 401/403 use `-32041`/`-32043`.
+  - `CancelTask` refuses to cancel terminal tasks.
+- **M6 Connection exhaustion guard**: Enforces per-IP concurrent connection limit for non-loopback sources (`AGY_A2A_MAX_CONNS_PER_IP`, default `8`), `headersTimeout: 5000ms`, `keepAliveTimeout: 10000ms`, and `15s` idle socket timeout.
+- **M7 Inbox size & performance**: Stores compact JSON, caps at `200` tasks and `4 MB` (`AGY_A2A_MAX_INBOX_BYTES`), and keeps cache synchronized across writes.
+- **M8 Transient I/O write protection**: `mutateConfig()` / `mutateInboxStore()` pass `throwOnIoError: true` so `EACCES`/`EBUSY` aborts writes instead of silently wiping files.
+- **M9 Restrict MCP peer registration**: Added `inbound.allowMcpPeerRegistration` (default **`false`**), blocking `a2a_configure_peer` from adding new peers or changing target URLs unless explicitly enabled.
+- **M10 Untrusted peer output tagging**: `a2a_discover`, `a2a_send_message`, `a2a_get_task`, `a2a_inbox_list`, and `a2a_inbox_wait` include `contentTrust: "untrusted_external_peer"`, `securityNotice`, and nonce-wrapped `untrustedText`.
+- **M11 Late chunk isolation after timeout**: Tracks `activeSessionTurns` and `taintedSessions` in `acp_client.mjs` and clears `contextMap` on timeout so late chunks cannot leak into the next turn.
+- **M12 Locale-independent tests & failure paths**: Expanded test suite to **58 tests**, verified passing under both `AGY_A2A_LOCALE=zh-TW` and `AGY_A2A_LOCALE=en`.
+
+---
+
 ## [v1.7.2] - 2026-12-12
 
 ### Security & Reliability

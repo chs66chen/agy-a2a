@@ -8,6 +8,34 @@
 
 ---
 
+## [v1.8.0] - 2026-12-12
+
+### 安全性重大修復（H1–H3）
+- **H1 防止 ACP 錯誤導致伺服器崩潰**：`acp_client.mjs` 的 `prompt()` `current.finally(...)` 補上 `.catch(() => {})` 並監聽 `child.stdin.on("error")`，徹底修復逾時、子程序結束與找不到 `agy` 時引發 Unhandled Rejection 崩潰的問題。
+- **H2 ACP 提示詞隔離與安全預設**：
+  - `buildUntrustedPrompt()` 改用隨機 16-hex nonce 標籤（`<untrusted_a2a_message_<nonce>>`）並轉義同類標籤，防範對端跳出不可信內容區塊。
+  - `_buildChildEnv()` 改採嚴格環境變數白名單（剔除所有非必要與敏感變數）。
+  - 未設定工作區時改用獨立隔離的暫存目錄（`os.tmpdir()/agy-a2a-acp-workspace`，`0o700`），絕不使用伺服器所在目錄。
+  - 全新設定檔預設關閉 `autoReply.enabled`（`false`）並採用唯讀 `mode: "plan"`（不影響既有設定檔）。注意：`--sandbox` 實際限制能力取決於本機 `agy` CLI 版本。
+- **H3 處理中任務過期機制**：新增 `inbound.taskTtlSec`（預設 `600` 秒），`SendMessage` 前與每 60 秒定期掃描清理過期 `TASK_STATE_WORKING` 任務，並於啟動時清理重啟遺留的孤兒任務，防止永久卡死 `429`。
+
+### 安全性、規格與架構修復（M1–M12）
+- **M1 `/setup` 本機金鑰驗證**：啟動時產生 256-bit 金鑰並寫入 `peers.json.setup-key`（`0o600`），未解鎖的 `GET /setup` 不內嵌 `CSRF Token`、所有 `/api/*` 回 `401`；支援 `?key=` 交換 `HttpOnly; SameSite=Strict` Cookie 或 `POST /api/setup-unlock`，並防止 `ssh -R` / `socat` 轉發直接竊取明文 Token。側邊欄看板（`visibility: ["app"]`）可一鍵自動解鎖開啟，對模型絕不暴露金鑰。
+- **M2–M5 A2A v1.0 規格對齊**：
+  - `SendMessage`（v1.0）回傳 `{ task: ... }` 包裝（`message/send` legacy 維持原格式），並支援對既有非終態任務帶 `taskId` 追問（保留最近 20 筆 `history`）。
+  - Agent Card 補上必填欄位 `supportedInterfaces`（`JSONRPC` / `1.0`）。
+  - 修正標準錯誤碼：`TaskNotFoundError` = `-32001`、`TaskNotCancelableError` = `-32002`、`UnsupportedOperationError` = `-32004`；HTTP 401/403 改用 `-32041`/`-32043`。
+  - `CancelTask` 拒絕取消終態任務（已完成／失敗／已取消／已拒絕）。
+- **M6 防單機閒置連線耗盡**：新增非 loopback 單一來源 IP 同時連線上限（`AGY_A2A_MAX_CONNS_PER_IP`，預設 `8`）、`headersTimeout: 5000ms`、`keepAliveTimeout: 10000ms` 與閒置 socket `15s` 逾時。
+- **M7 收件匣效能與容量上限**：`inbox.json` 改用精簡 JSON（無縮排）、預設上限 `200` 筆與 `4 MB`（`AGY_A2A_MAX_INBOX_BYTES`），寫入後同步快取供 `mutateInboxStore` 複用。
+- **M8 瞬態 I/O 寫入保護**：`mutateConfig()` / `mutateInboxStore()` 讀取時傳入 `throwOnIoError: true`，避免 `EACCES`/`EBUSY` 導致靜默清空檔案。
+- **M9 限制模型新增 Peer／改 URL**：新增 `inbound.allowMcpPeerRegistration`（預設 **`false`**），預設禁止 `a2a_configure_peer` 新增 Peer 或變更既有 Peer 目標 URL。
+- **M10 外部內容不可信標記**：`a2a_discover`、`a2a_send_message`、`a2a_get_task`、`a2a_inbox_list`、`a2a_inbox_wait` 回傳皆附帶 `contentTrust: "untrusted_external_peer"`、`securityNotice` 與 `untrustedText`。
+- **M11 逾時舊片段隔離**：`acp_client.mjs` 新增 `activeSessionTurns` 與 `taintedSessions`，逾時或取消後忽略遲到串流片段並清除 `contextMap` 對應，防止污染下一輪對話。
+- **M12 測試去語系化與失敗路徑覆蓋**：測試套件擴充至 **58 項**，並於 `zh-TW` 與 `en` 雙語環境皆驗證全數通過。
+
+---
+
 ## [v1.7.2] - 2026-12-12
 
 ### 安全性與可靠性（Security & Reliability）

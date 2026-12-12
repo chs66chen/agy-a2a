@@ -2,7 +2,7 @@
 
 **語言 / Language**: 繁體中文 | [English](INSTALL.en.md) | [返回 README](../README.md)
 
-本文件說明如何在 **Windows**、**macOS** 與 **Linux** 上安裝、升級、設定、驗證並串接 **AGY A2A**（Antigravity 雙向多代理外掛 v1.7.2）。
+本文件說明如何在 **Windows**、**macOS** 與 **Linux** 上安裝、升級、設定、驗證並串接 **AGY A2A**（Antigravity 雙向多代理外掛 v1.8.0）。
 
 > [!CAUTION]
 > **嚴重警告：本外掛「一定只能在受信任內網或加密 VPN 環境內使用」！**

@@ -1,5 +1,5 @@
 /**
- * AGY A2A 本機 Web 管理控制台（HTML 產生器 v1.7.2）
+ * AGY A2A 本機 Web 管理控制台（HTML 產生器 v1.8.0）
  *
  * 僅供本機直連 loopback（127.0.0.1 / ::1，禁止反向代理存取），並驗證 Host / Origin / CSRF Token 與 CSP nonce：
  * 1. 本機 A2A Port 與所有可用網路位址（VPN / 區網）
@@ -11,6 +11,72 @@
  *
  * 支援繁體中文（zh-TW）與英文（en）即時切換，並支援 URL ?lang=en / ?lang=zh-TW。
  */
+
+/**
+ * 產生未解鎖狀態的 /setup 金鑰驗證頁面（絕不內嵌 CSRF Token 或任何設定/Token 資訊）。
+ */
+export function renderSetupUnlockHtml(cspNonce = "", initialLang = "", keyFileName = "peers.json.setup-key") {
+  const safeNonce = String(cspNonce || "").replace(/[^A-Za-z0-9+/=_-]/g, "");
+  const safeKeyFile = String(keyFileName || "peers.json.setup-key").replace(/[&<>"']/g, "");
+  const isEn = initialLang === "en";
+  return `<!DOCTYPE html>
+<html lang="${isEn ? "en" : "zh-Hant"}">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Antigravity A2A 管理控制台</title>
+<style>
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:24px; background:#0f172a; color:#f1f5f9; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft JhengHei",sans-serif; }
+  .box { width:100%; max-width:440px; background:#1e293b; border:1px solid #334155; border-radius:14px; padding:24px; }
+  h1 { margin:0 0 8px; font-size:20px; }
+  p { margin:0 0 14px; font-size:13px; color:#94a3b8; line-height:1.5; }
+  input { width:100%; box-sizing:border-box; padding:10px 12px; border-radius:8px; border:1px solid #334155; background:#0b1120; color:#f1f5f9; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:13px; }
+  button { margin-top:12px; width:100%; padding:9px 14px; border:0; border-radius:8px; background:#38bdf8; color:#082f49; font-weight:700; font-size:13px; cursor:pointer; }
+  button:hover { background:#0ea5e9; }
+  .err { margin-top:10px; font-size:12.5px; color:#fca5a5; min-height:18px; }
+  code { background:#020617; padding:2px 6px; border-radius:4px; }
+</style>
+</head>
+<body>
+<div class="box">
+  <h1>${isEn ? "Antigravity A2A Console Locked" : "Antigravity A2A 管理控制台（已鎖定）"}</h1>
+  <p>${
+    isEn
+      ? `Enter the local access key from <code>${safeKeyFile}</code> (or open Settings from the AGY A2A sidebar dashboard) to unlock. This prevents unauthorized access via SSH/port forwarding.`
+      : `請輸入本機金鑰檔 <code>${safeKeyFile}</code> 中的存取金鑰（或直接從 AGY A2A 輔助側邊欄看板點「設定頁」開啟），以防止透過 SSH / 通訊埠轉發遠端讀取 Token。`
+  }</p>
+  <form id="unlockForm">
+    <input id="keyInput" type="password" autocomplete="off" placeholder="${isEn ? "Paste setup access key..." : "貼上存取金鑰..."}" required />
+    <button type="submit">${isEn ? "Unlock Console" : "解鎖管理控制台"}</button>
+  </form>
+  <div id="errBox" class="err"></div>
+</div>
+<script nonce="${safeNonce}">
+document.getElementById("unlockForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const errBox = document.getElementById("errBox");
+  errBox.textContent = "";
+  const key = document.getElementById("keyInput").value.trim();
+  try {
+    const res = await fetch("/api/setup-unlock", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      errBox.textContent = data.error || "${isEn ? "Invalid key" : "金鑰無效"}";
+      return;
+    }
+    window.location.reload();
+  } catch (err) {
+    errBox.textContent = String(err && err.message ? err.message : err);
+  }
+});
+</script>
+</body>
+</html>`;
+}
 
 export function renderSetupHtml(csrfToken = "", cspNonce = "", initialLang = "") {
   const safeCsrfLiteral = JSON.stringify(String(csrfToken || "")).replace(/</g, "\\u003c");
@@ -324,9 +390,14 @@ export function renderSetupHtml(csrfToken = "", cspNonce = "", initialLang = "")
           <label for="peerRateLimitPerMin" data-i18n="peerRateLimitLabel">每個 Peer 每分鐘請求上限（預設值）</label>
           <input id="peerRateLimitPerMin" type="number" min="1" max="10000" placeholder="30" />
         </div>
+        <div>
+          <label for="taskTtlSec" data-i18n="taskTtlSecLabel">處理中任務過期上限（秒，防止卡死 429）</label>
+          <input id="taskTtlSec" type="number" min="30" max="86400" placeholder="600" />
+        </div>
       </div>
       <div class="check-row" style="margin-top:12px;margin-bottom:4px">
         <label><input id="rejectDuplicateTokens" type="checkbox" /> <span data-i18n="rejectDupTokensLabel">封鎖重複 Inbound Token（開啟後：執行期回傳 401、寫入端拒絕重複；預設關閉）</span></label>
+        <label><input id="allowMcpPeerRegistration" type="checkbox" /> <span data-i18n="allowMcpPeerRegLabel">允許 MCP 工具新增 Peer 或變更目標 URL（預設關閉）</span></label>
       </div>
       <div class="row" style="margin-top:12px">
         <button class="primary" data-action="save-security" data-i18n="saveSecurityBtn">儲存白名單與流量限制</button>
@@ -564,7 +635,7 @@ export function renderSetupHtml(csrfToken = "", cspNonce = "", initialLang = "")
     </table>
   </section>
 
-  <footer>AGY A2A v1.7.2 — <span data-i18n="footerLanOnly">僅限 VPN 或受信任內網環境使用</span></footer>
+  <footer>AGY A2A v1.8.0 — <span data-i18n="footerLanOnly">僅限 VPN 或受信任內網環境使用</span></footer>
 </div>
 
 <div id="toast" class="toast"></div>
@@ -593,7 +664,9 @@ const I18N = {
     maxPendingTasksLabel: "待處理任務上限（筆）",
     maxMessageCharsLabel: "單則訊息長度上限（字元）",
     peerRateLimitLabel: "每個 Peer 每分鐘請求上限（預設值）",
+    taskTtlSecLabel: "處理中任務過期上限（秒，防止卡死 429）",
     rejectDupTokensLabel: "封鎖重複 Inbound Token（開啟後：執行期回傳 401、寫入端拒絕重複；預設關閉）",
+    allowMcpPeerRegLabel: "允許 MCP 工具新增 Peer 或變更目標 URL（預設關閉）",
     saveSecurityBtn: "儲存白名單與流量限制",
     allowlistImmediateHint: "白名單立即生效；非白名單來源的所有請求（含 /health）一律回傳 403。",
     backupTitle: "偵測到舊版遷移備份檔（內含明文 Token）",
@@ -744,7 +817,9 @@ const I18N = {
     maxPendingTasksLabel: "Max Pending Tasks",
     maxMessageCharsLabel: "Max Message Length (chars)",
     peerRateLimitLabel: "Default Rate Limit per Peer (req/min)",
+    taskTtlSecLabel: "Working Task Expiry TTL (sec, prevents stuck 429)",
     rejectDupTokensLabel: "Reject duplicate Inbound Tokens (when enabled: runtime returns 401, writes return 409; default OFF)",
+    allowMcpPeerRegLabel: "Allow MCP tools to register new peers or change target URLs (default OFF)",
     saveSecurityBtn: "Save Allowlist & Limits",
     allowlistImmediateHint: "Changes take effect immediately; non-allowlisted requests (including /health) return 403.",
     backupTitle: "Legacy migration backup files detected (contain plaintext tokens)",
@@ -1212,7 +1287,9 @@ function renderData(data) {
   setVal("maxPendingTasks", data.inbound?.maxPendingTasks ?? 20);
   setVal("maxMessageChars", data.inbound?.maxMessageChars ?? 32768);
   setVal("peerRateLimitPerMin", data.inbound?.peerRateLimitPerMin ?? 30);
+  setVal("taskTtlSec", data.inbound?.taskTtlSec ?? 600);
   document.getElementById("rejectDuplicateTokens").checked = Boolean(data.inbound?.rejectDuplicateTokens);
+  document.getElementById("allowMcpPeerRegistration").checked = Boolean(data.inbound?.allowMcpPeerRegistration);
 
   renderPeers(data.peers || []);
 
@@ -1285,7 +1362,9 @@ async function saveSecurity() {
       maxPendingTasks: Number(val("maxPendingTasks")),
       maxMessageChars: Number(val("maxMessageChars")),
       peerRateLimitPerMin: Number(val("peerRateLimitPerMin")),
+      taskTtlSec: Number(val("taskTtlSec")),
       rejectDuplicateTokens: document.getElementById("rejectDuplicateTokens").checked,
+      allowMcpPeerRegistration: document.getElementById("allowMcpPeerRegistration").checked,
     }));
     showToast(t("securitySaved"));
   } catch (err) {

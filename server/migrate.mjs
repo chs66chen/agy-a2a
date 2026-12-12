@@ -37,6 +37,7 @@ export const DEFAULT_LIMITS = Object.freeze({
   maxPendingTasks: 20,
   maxMessageChars: 32768,
   peerRateLimitPerMin: 30,
+  taskTtlSec: 600,
 });
 
 const DEFAULT_RPC_PATH = "/a2a/v1";
@@ -132,16 +133,19 @@ export function normalizeConfigV2(input) {
       maxPendingTasks: posInt(inb.maxPendingTasks, DEFAULT_LIMITS.maxPendingTasks),
       maxMessageChars: posInt(inb.maxMessageChars, DEFAULT_LIMITS.maxMessageChars),
       peerRateLimitPerMin: posInt(inb.peerRateLimitPerMin, DEFAULT_LIMITS.peerRateLimitPerMin),
+      taskTtlSec: posInt(inb.taskTtlSec, DEFAULT_LIMITS.taskTtlSec, 86400),
       rejectDuplicateTokens: inb.rejectDuplicateTokens === true,
+      allowMcpPeerRegistration: inb.allowMcpPeerRegistration === true,
     },
     autoReply: {
-      enabled: ar.enabled !== false,
+      // 安全預設值：新設定檔預設關閉自動回覆，並採用唯讀 plan 模式
+      enabled: ar.enabled === true,
       engine: str(ar.engine) || "acp",
       agyPath: str(ar.agyPath),
       workspace: str(ar.workspace),
       model: str(ar.model),
       effort: typeof ar.effort === "string" ? ar.effort : "low",
-      mode: str(ar.mode) || "auto",
+      mode: str(ar.mode) || "plan",
       sandbox: ar.sandbox !== false,
       timeoutSec: posInt(ar.timeoutSec, 120),
       continueContext: ar.continueContext !== false,

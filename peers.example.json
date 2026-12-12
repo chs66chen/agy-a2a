@@ -20,16 +20,18 @@
     "maxPendingTasks": 20,
     "maxMessageChars": 32768,
     "peerRateLimitPerMin": 30,
-    "rejectDuplicateTokens": false
+    "taskTtlSec": 600,
+    "rejectDuplicateTokens": false,
+    "allowMcpPeerRegistration": false
   },
   "autoReply": {
-    "enabled": true,
+    "enabled": false,
     "engine": "acp",
     "agyPath": "",
     "workspace": "",
     "model": "",
     "effort": "low",
-    "mode": "auto",
+    "mode": "plan",
     "sandbox": true,
     "timeoutSec": 120,
     "continueContext": true,

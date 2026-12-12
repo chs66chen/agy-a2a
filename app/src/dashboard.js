@@ -1,5 +1,5 @@
 /**
- * Antigravity A2A 輔助側邊欄即時看板（MCP App 前端 v1.7.2）
+ * Antigravity A2A 輔助側邊欄即時看板（MCP App 前端 v1.8.0）
  *
  * 使用官方 @modelcontextprotocol/ext-apps SDK 與 Antigravity 宿主通訊：
  * - 先註冊 ontoolinput / ontoolresult / onhostcontextchanged，再呼叫 connect()
@@ -14,7 +14,7 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
 
-const app = new App({ name: "Antigravity A2A 看板", version: "1.7.2" }, {});
+const app = new App({ name: "Antigravity A2A 看板", version: "1.8.0" }, {});
 const LANG_STORAGE_KEY = "agy_a2a_dashboard_locale";
 
 const I18N = {
@@ -515,9 +515,10 @@ function bindEvents() {
     syncAutoRefreshTimer();
   });
   document.getElementById("btn-setup")?.addEventListener("click", () => {
-    if (state.snapshot?.setupUrl) {
-      const sep = state.snapshot.setupUrl.includes("?") ? "&" : "?";
-      app.openLink({ url: `${state.snapshot.setupUrl}${sep}lang=${encodeURIComponent(state.lang)}` }).catch(() => {});
+    const targetUrl = state.snapshot?.setupUnlockUrl || state.snapshot?.setupUrl;
+    if (targetUrl) {
+      const sep = targetUrl.includes("?") ? "&" : "?";
+      app.openLink({ url: `${targetUrl}${sep}lang=${encodeURIComponent(state.lang)}` }).catch(() => {});
     }
   });
 
