@@ -140,7 +140,10 @@ Incoming A2A messages are handled by a persistent `agy acp` subprocess by defaul
 Built-in safeguards:
 - **VPN / LAN Only**: Designed for trusted VPN overlay networks or private LANs; avoid exposing HTTP port `9999` to the public internet.
 - **Constant-Time Token Comparison**: Uses `crypto.timingSafeEqual` for Bearer Token checks.
-- **Loopback-Only Console**: `/setup` and `/api/*` reject any request not originating from `127.0.0.1` or `::1`.
+- **Hardened Setup Console (DNS Rebinding / CSRF / Clickjacking)**: `/setup` and `/api/*` enforce loopback source IPs and strict local `Host` headers. All `/api/*` calls require valid `Origin`/`Sec-Fetch-Site`, a per-launch `X-AGY-Setup-Token` CSRF token, and `application/json` for write endpoints, plus `X-Frame-Options: DENY` and `Content-Security-Policy`.
+- **Web API `agyPath` Lockdown**: `autoReply.agyPath` is read-only in `/setup` and blocked from changes via `POST /api/setup`. Running Node scripts (`.js`/`.mjs`/`.cjs`) as `agyPath` is disallowed by default.
+- **Per-Peer Task & Session Isolation**: `GetTask`/`CancelTask` verify `fromPeer` ownership, `SendMessage` rejects duplicate `taskId` values, and ACP sessions are isolated under `${fromPeer}:${contextId}`.
+- **SSRF, Rate Limiting & File Permissions**: Outbound URLs allow only `http:`/`https:`, block common cloud metadata hosts, and refuse `3xx` redirects (`redirect: "manual"`). Repeated Inbound `401` failures trigger `429 Too Many Requests`. Sensitive files use mode `0o600` on supported platforms, and `inbox.json` caps stored `tasks` at 500 entries.
 - **Anti-Recursion & Permission Isolation**: Injects `OPENCLAW_A2A_INBOUND_DISABLED=1` into the `agy acp` child process and automatically rejects/cancels reverse permission requests in unattended mode.
 - **No Plaintext Token Leakage**: MCP tool outputs, dashboard snapshots, and sanitized error messages never return plaintext tokens.
 

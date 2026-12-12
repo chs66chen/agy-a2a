@@ -51,6 +51,11 @@ export class AgyAcpClient {
     const isNodeScript = /\.(mjs|cjs|js)$/i.test(rawPath);
 
     if (isNodeScript) {
+      if (process.env.AGY_A2A_ALLOW_SCRIPT_ACP !== "1") {
+        throw new Error(
+          "基於安全考量，預設禁止將 agyPath 指向 Node 腳本檔（.js/.mjs/.cjs）"
+        );
+      }
       return {
         command: process.execPath,
         args: [rawPath],

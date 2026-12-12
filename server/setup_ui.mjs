@@ -10,7 +10,8 @@
  * 6. 含來源識別（fromPeer）的 Inbound 收件匣紀錄
  */
 
-export function renderSetupHtml() {
+export function renderSetupHtml(csrfToken = "") {
+  const safeCsrfLiteral = JSON.stringify(String(csrfToken || "")).replace(/</g, "\\u003c");
   return `<!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
@@ -376,8 +377,8 @@ export function renderSetupHtml() {
         <input id="advertisedUrl" type="text" placeholder="例如 http://192.0.2.10:9999" />
       </div>
       <div style="grid-column:1 / -1">
-        <label for="arAgyPath">agy 執行檔路徑</label>
-        <input id="arAgyPath" type="text" placeholder="留空自動偵測 agy（或填入 agy 執行檔完整路徑）" />
+        <label for="arAgyPath">agy 執行檔路徑（基於安全考量唯讀，如需變更請手動編輯本機 <code>peers.json</code>）</label>
+        <input id="arAgyPath" type="text" readonly placeholder="留空自動偵測 agy（或於 peers.json 手動設定完整路徑）" />
       </div>
       <div>
         <label for="arWorkspace">工作區目錄</label>
@@ -457,7 +458,17 @@ export function renderSetupHtml() {
 <div id="toast" class="toast"></div>
 
 <script>
+const SETUP_CSRF_TOKEN = ${safeCsrfLiteral};
 let currentData = null;
+
+async function apiFetch(url, options = {}) {
+  const method = (options.method || "GET").toUpperCase();
+  const headers = { ...(options.headers || {}), "X-AGY-Setup-Token": SETUP_CSRF_TOKEN };
+  if (options.body !== undefined && !headers["Content-Type"]) {
+    headers["Content-Type"] = "application/json";
+  }
+  return fetch(url, { ...options, method, headers });
+}
 
 function showToast(msg, isError = false) {
   const el = document.getElementById("toast");
@@ -527,7 +538,7 @@ function editPeer(name) {
 
 async function generatePeerTokenIntoInput() {
   try {
-    const res = await fetch("/api/generate-peer-token", { method: "POST" });
+    const res = await apiFetch("/api/generate-peer-token", { method: "POST" });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "產生失敗");
     document.getElementById("pfToken").value = data.token;
@@ -551,7 +562,7 @@ async function savePeer() {
     token: document.getElementById("pfToken").value.trim(),
   };
   try {
-    const res = await fetch("/api/peers", {
+    const res = await apiFetch("/api/peers", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -570,7 +581,7 @@ async function setDefaultPeer(name) {
   const p = currentData.peers.find((item) => item.name === name);
   if (!p) return;
   try {
-    const res = await fetch("/api/peers", {
+    const res = await apiFetch("/api/peers", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ...p, setDefault: true }),
@@ -590,7 +601,7 @@ async function testPeer(name) {
   box.className = "test-box";
   box.textContent = "正在測試連線至 " + name + " ...";
   try {
-    const res = await fetch("/api/peers/" + encodeURIComponent(name) + "/test", { method: "POST" });
+    const res = await apiFetch("/api/peers/" + encodeURIComponent(name) + "/test", { method: "POST" });
     const data = await res.json();
     if (data.ok) {
       box.className = "test-box ok";
@@ -610,7 +621,7 @@ async function testPeer(name) {
 async function deletePeer(name) {
   if (!confirm("確定要刪除 Peer「" + name + "」嗎？")) return;
   try {
-    const res = await fetch("/api/peers/" + encodeURIComponent(name), { method: "DELETE" });
+    const res = await apiFetch("/api/peers/" + encodeURIComponent(name), { method: "DELETE" });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "刪除失敗");
     renderData(data);
@@ -636,10 +647,10 @@ function renderPeers(peers) {
       '<td class="mono">' + escapeHtml(p.url) + escapeHtml(p.rpcPath) + "</td>" +
       "<td>" + tokenMode + "</td>" +
       '<td><div class="row" style="gap:4px">' +
-        '<button class="sm" onclick="editPeer(' + JSON.stringify(p.name) + ')">編輯</button>' +
-        '<button class="sm" onclick="testPeer(' + JSON.stringify(p.name) + ')">測試</button>' +
-        (!p.isDefault ? '<button class="sm" onclick="setDefaultPeer(' + JSON.stringify(p.name) + ')">設預設</button>' : "") +
-        '<button class="sm danger" onclick="deletePeer(' + JSON.stringify(p.name) + ')">刪除</button>' +
+        '<button class="sm" data-peer-action="edit" data-peer-name="' + safeName + '">編輯</button>' +
+        '<button class="sm" data-peer-action="test" data-peer-name="' + safeName + '">測試</button>' +
+        (!p.isDefault ? '<button class="sm" data-peer-action="default" data-peer-name="' + safeName + '">設預設</button>' : "") +
+        '<button class="sm danger" data-peer-action="delete" data-peer-name="' + safeName + '">刪除</button>' +
       "</div></td>" +
     "</tr>";
   }).join("");
@@ -672,7 +683,7 @@ function renderData(data) {
         '<div class="row" style="margin-top:4px">' +
         '<span class="info-label" style="min-width:90px">' + escapeHtml(a.interface) + "</span>" +
         '<span class="mono" style="flex:1">' + escapeHtml(a.rpcUrl) + "</span>" +
-        '<button class="sm" onclick="copyText(' + JSON.stringify(a.rpcUrl) + ')">複製</button></div>'
+        '<button class="sm" data-copy-text="' + escapeHtml(a.rpcUrl) + '">複製</button></div>'
       ).join("");
   } else {
     addrBox.innerHTML = "";
@@ -716,14 +727,14 @@ function renderData(data) {
 }
 
 async function loadSetup() {
-  const res = await fetch("/api/setup");
+  const res = await apiFetch("/api/setup");
   if (!res.ok) throw new Error("無法載入設定");
   renderData(await res.json());
 }
 
 async function generateSharedToken() {
   try {
-    const res = await fetch("/api/generate-token", { method: "POST" });
+    const res = await apiFetch("/api/generate-token", { method: "POST" });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "產生失敗");
     renderData(data);
@@ -735,7 +746,7 @@ async function generateSharedToken() {
 
 async function saveSharedToken() {
   try {
-    const res = await fetch("/api/setup", {
+    const res = await apiFetch("/api/setup", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ sharedToken: document.getElementById("sharedToken").value.trim() }),
@@ -760,7 +771,6 @@ async function saveSettings() {
       enabled: document.getElementById("arEnabled").checked,
       sandbox: document.getElementById("arSandbox").checked,
       continueContext: document.getElementById("arContinue").checked,
-      agyPath: document.getElementById("arAgyPath").value.trim(),
       workspace: document.getElementById("arWorkspace").value.trim(),
       model: document.getElementById("arModel").value.trim(),
       effort: document.getElementById("arEffort").value,
@@ -769,7 +779,7 @@ async function saveSettings() {
     },
   };
   try {
-    const res = await fetch("/api/setup", {
+    const res = await apiFetch("/api/setup", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -785,7 +795,7 @@ async function saveSettings() {
 
 async function loadInbox() {
   try {
-    const res = await fetch("/api/inbox");
+    const res = await apiFetch("/api/inbox");
     if (!res.ok) return;
     const data = await res.json();
     const tbody = document.getElementById("inboxBody");
@@ -810,6 +820,23 @@ async function loadInbox() {
     }).join("");
   } catch {}
 }
+
+document.addEventListener("click", (e) => {
+  const peerBtn = e.target.closest("[data-peer-action]");
+  if (peerBtn) {
+    const action = peerBtn.getAttribute("data-peer-action");
+    const name = peerBtn.getAttribute("data-peer-name") || "";
+    if (action === "edit") editPeer(name);
+    else if (action === "test") testPeer(name);
+    else if (action === "default") setDefaultPeer(name);
+    else if (action === "delete") deletePeer(name);
+    return;
+  }
+  const copyBtn = e.target.closest("[data-copy-text]");
+  if (copyBtn) {
+    copyText(copyBtn.getAttribute("data-copy-text") || "");
+  }
+});
 
 resetPeerForm();
 loadSetup().catch((err) => showToast(err.message, true));

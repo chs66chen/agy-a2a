@@ -140,7 +140,10 @@ agy-a2a/
 內建安全防護機制：
 - **VPN / 內網使用原則**：僅於受信任內網或 VPN 環境使用，避免直接暴露 HTTP Port `9999` 於公網。
 - **常數時間 Token 比對**：使用 `crypto.timingSafeEqual` 驗證 Bearer Token，降低時序攻擊風險。
-- **管理控制台存取限制**：`/setup` 與 `/api/*` 嚴格限定 `127.0.0.1` / `::1` loopback 存取。
+- **管理控制台全面防護（DNS Rebinding / CSRF / Clickjacking）**：`/setup` 與 `/api/*` 嚴格限定 `127.0.0.1` / `::1` loopback 連線與本機 `Host` 標頭，所有 `/api/*` 強制驗證 `Origin` / `Sec-Fetch-Site`、隨機 `X-AGY-Setup-Token` 與 `application/json`，並加上 `X-Frame-Options: DENY` 與 `Content-Security-Policy`。
+- **禁止透過 Web API 篡改執行檔路徑**：`autoReply.agyPath` 於 `/setup` 為唯讀且禁止透過 `/api/setup` 修改；預設亦拒絕將 `agyPath` 指向 Node 腳本（`.js`/`.mjs`/`.cjs`）。
+- **多 Peer 任務與 Session 隔離**：`GetTask` / `CancelTask` 強制驗證 `fromPeer` 歸屬權；`SendMessage` 拒絕重複 `taskId`，並以 `${fromPeer}:${contextId}` 隔離各 Peer 的 ACP 對話 Session。
+- **SSRF、速率限制與檔案權限硬化**：Outbound URL 封鎖非 `http/https` 與常見雲端 Metadata 位址且拒絕跟隨 `3xx` 重導向；Inbound `401` 認證失敗超過門檻自動回傳 `429`；敏感設定／紀錄檔於支援平台設為 `0o600` 並限制 `inbox.json` 的 `tasks` 上限（500 筆）。
 - **防遞迴與權限隔離**：`agy acp` 子程序自動注入 `OPENCLAW_A2A_INBOUND_DISABLED=1`，並在無人值守自動回覆時預設拒絕/取消反向權限請求。
 - **絕不洩漏 Token 明文**：MCP 工具輸出、看板快照與錯誤訊息皆不回傳 Token 明文。
 

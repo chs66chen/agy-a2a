@@ -54,6 +54,21 @@ const DEFAULT_AGY_PATH =
 const DEFAULT_WORKSPACE = "";
 const DASHBOARD_URI = "ui://antigravity-a2a/dashboard.html";
 const DASHBOARD_HTML_PATH = path.join(PLUGIN_ROOT, "server", "dashboard.html");
+const SETUP_CSRF_TOKEN = crypto.randomBytes(24).toString("hex");
+const MAX_INBOX_TASKS = 500;
+const MAX_CONTEXT_MAP_ENTRIES = 500;
+const AUTH_RATE_WINDOW_MS = 60 * 1000;
+const BLOCKED_METADATA_HOSTS = new Set([
+  "169.254.169.254",
+  "metadata.google.internal",
+  "100.100.100.200",
+  "fd00:ec2::254",
+]);
+const SETUP_CSP =
+  "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+
+// 追蹤各來源 IP 的 401 認證失敗紀錄（ip -> number[] timestamps）
+const authFailures = new Map();
 
 // 常駐 ACP Client 實例（供自動即時回覆使用）
 const acpClient = new AgyAcpClient();
@@ -165,6 +180,117 @@ function isLoopbackAddress(remoteAddress) {
 }
 
 /**
+ * 嚴格驗證本機管理控制台的 Host 標頭，防範 DNS Rebinding 攻擊。
+ */
+function isAllowedLocalHostHeader(req, expectedPort) {
+  const rawHost = String(req.headers.host || "").trim().toLowerCase();
+  if (!rawHost) return false;
+  const match = /^(\[::1\]|127\.0\.0\.1|localhost)(?::(\d{1,5}))?$/.exec(rawHost);
+  if (!match) return false;
+  if (match[2] !== undefined && expectedPort) {
+    const portNum = Number(match[2]);
+    if (!Number.isInteger(portNum) || portNum !== expectedPort) return false;
+  }
+  return true;
+}
+
+/**
+ * 驗證本機管理 API 的 Origin / Sec-Fetch-Site 標頭，防範跨站 CSRF。
+ */
+function isAllowedLocalOrigin(req) {
+  const secFetchSite = String(req.headers["sec-fetch-site"] || "").trim().toLowerCase();
+  if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
+    return false;
+  }
+  const origin = String(req.headers.origin || "").trim();
+  if (!origin) return true;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== "http:") return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 驗證 Outbound URL 僅允許 http/https，並封鎖常見雲端 Metadata 位址（基礎 SSRF 防護）。
+ */
+function validateOutboundUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || "").trim());
+  } catch {
+    throw new Error(`無效的 URL：${rawUrl}`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`基於安全考量，僅允許 http:// 或 https:// 協定（收到 ${parsed.protocol}）`);
+  }
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (BLOCKED_METADATA_HOSTS.has(hostname)) {
+    throw new Error(`基於安全考量，禁止連線至雲端 Metadata 位址：${hostname}`);
+  }
+  return parsed.toString().replace(/\/+$/, "");
+}
+
+/**
+ * 寫入敏感設定／紀錄檔，於支援平台限制權限為僅擁有者可讀寫（0o600）。
+ */
+function writeSensitiveFile(filePath, content) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, content, { encoding: "utf8", mode: 0o600 });
+  if (process.platform !== "win32") {
+    try { fs.chmodSync(filePath, 0o600); } catch {}
+  }
+}
+
+/**
+ * 檢查來源 IP 是否超過 401 認證失敗速率限制。
+ */
+function getAuthRateLimitMax() {
+  const envVal = process.env.AGY_A2A_AUTH_RATE_LIMIT;
+  if (envVal !== undefined && envVal !== "") {
+    const n = Number(envVal);
+    if (Number.isInteger(n) && n > 0) return n;
+  }
+  return 20;
+}
+
+function isAuthRateLimited(remoteIp) {
+  const key = remoteIp || "unknown";
+  const now = Date.now();
+  const limit = getAuthRateLimitMax();
+  const list = authFailures.get(key);
+  if (!list || list.length === 0) return false;
+  const fresh = list.filter((ts) => now - ts < AUTH_RATE_WINDOW_MS);
+  if (fresh.length === 0) {
+    authFailures.delete(key);
+    return false;
+  }
+  authFailures.set(key, fresh);
+  return fresh.length >= limit;
+}
+
+function recordAuthFailure(remoteIp) {
+  const key = remoteIp || "unknown";
+  const now = Date.now();
+  const list = (authFailures.get(key) || []).filter((ts) => now - ts < AUTH_RATE_WINDOW_MS);
+  list.push(now);
+  authFailures.set(key, list);
+  if (authFailures.size > 500) {
+    for (const [k, timestamps] of authFailures.entries()) {
+      const kept = timestamps.filter((ts) => now - ts < AUTH_RATE_WINDOW_MS);
+      if (kept.length === 0) authFailures.delete(k);
+    }
+  }
+}
+
+function clearAuthFailures(remoteIp) {
+  if (remoteIp) authFailures.delete(remoteIp);
+}
+
+/**
  * 組合基底 URL 與路徑。
  */
 function joinUrl(baseUrl, subPath) {
@@ -243,8 +369,7 @@ function loadConfig() {
  * 寫回 peers.json 設定檔。
  */
 function saveConfig(config) {
-  fs.mkdirSync(path.dirname(CONFIG_PATH), { recursive: true });
-  fs.writeFileSync(CONFIG_PATH, `${JSON.stringify(config, null, 2)}\n`, "utf8");
+  writeSensitiveFile(CONFIG_PATH, `${JSON.stringify(config, null, 2)}\n`);
 }
 
 /**
@@ -352,15 +477,28 @@ function loadInboxStore() {
  * 寫回持久化收件匣 inbox.json（完整保留 outbound 與 contextMap）。
  */
 function saveInboxStore(store) {
-  fs.mkdirSync(path.dirname(INBOX_PATH), { recursive: true });
-  fs.writeFileSync(
+  const allTasks = Array.isArray(store.tasks) ? store.tasks : [];
+  let trimmedTasks = allTasks;
+  if (allTasks.length > MAX_INBOX_TASKS) {
+    const working = allTasks.filter((t) => t && t.state === "TASK_STATE_WORKING");
+    const nonWorking = allTasks.filter((t) => !t || t.state !== "TASK_STATE_WORKING");
+    const keepCount = Math.max(0, MAX_INBOX_TASKS - working.length);
+    trimmedTasks = [...nonWorking.slice(-keepCount), ...working].slice(-MAX_INBOX_TASKS);
+  }
+  const rawCtx = store.contextMap && typeof store.contextMap === "object" ? store.contextMap : {};
+  const ctxEntries = Object.entries(rawCtx);
+  const trimmedCtx =
+    ctxEntries.length > MAX_CONTEXT_MAP_ENTRIES
+      ? Object.fromEntries(ctxEntries.slice(-MAX_CONTEXT_MAP_ENTRIES))
+      : rawCtx;
+
+  writeSensitiveFile(
     INBOX_PATH,
     `${JSON.stringify({
-      tasks: store.tasks || [],
+      tasks: trimmedTasks,
       outbound: (store.outbound || []).slice(-100),
-      contextMap: store.contextMap || {},
-    }, null, 2)}\n`,
-    "utf8"
+      contextMap: trimmedCtx,
+    }, null, 2)}\n`
   );
 }
 
@@ -404,12 +542,13 @@ async function triggerAutoReply(task) {
   if (!config.autoReply || !config.autoReply.enabled) return;
 
   const storeBefore = loadInboxStore();
-  const persistedSessionId = storeBefore.contextMap[task.contextId] || null;
+  const contextKey = `${task.fromPeer || "unknown"}:${task.contextId}`;
+  const persistedSessionId = storeBefore.contextMap[contextKey] || null;
   const shared = getEffectiveSharedToken(config);
 
   try {
     const res = await acpClient.prompt({
-      contextId: task.contextId,
+      contextId: contextKey,
       taskId: task.id,
       text: task.text,
       persistedSessionId,
@@ -425,7 +564,7 @@ async function triggerAutoReply(task) {
     if (storeAfter.tasks[idx].state !== "TASK_STATE_WORKING") return;
 
     if (res.sessionId) {
-      storeAfter.contextMap[task.contextId] = res.sessionId;
+      storeAfter.contextMap[contextKey] = res.sessionId;
     }
     storeAfter.tasks[idx].state = "TASK_STATE_COMPLETED";
     storeAfter.tasks[idx].replyText = res.text || "（已完成處理，無額外文字輸出）";
@@ -567,9 +706,11 @@ function resolveTarget(args = {}) {
     token = shared.token;
   }
 
+  const validatedBaseUrl = validateOutboundUrl(baseUrl);
+
   return {
     peerName: peer ? peerName : args.peer || null,
-    baseUrl: baseUrl.replace(/\/+$/, ""),
+    baseUrl: validatedBaseUrl,
     rpcPath: rpcPath.startsWith("/") ? rpcPath : `/${rpcPath}`,
     cardPath: cardPath.startsWith("/") ? cardPath : `/${cardPath}`,
     token,
@@ -609,9 +750,13 @@ async function callJsonRpc(target, method, params) {
 
   const resp = await fetchWithTimeout(
     endpoint,
-    { method: "POST", headers, body: JSON.stringify(payload) },
+    { method: "POST", headers, body: JSON.stringify(payload), redirect: "manual" },
     target.timeoutMs
   );
+
+  if (resp.status >= 300 && resp.status < 400) {
+    throw new Error(`基於安全考量，拒絕跟隨遠端重導向 HTTP ${resp.status} (${endpoint})`);
+  }
 
   const rawText = await resp.text();
   let json = null;
@@ -727,10 +872,13 @@ function readRequestBody(req) {
   });
 }
 
-function sendJson(res, statusCode, payload) {
+function sendJson(res, statusCode, payload, extraHeaders = {}) {
   res.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    ...extraHeaders,
   });
   res.end(JSON.stringify(payload));
 }
@@ -825,13 +973,18 @@ function waitForTaskCompletion(taskId, waitMs) {
     if (!taskWaiters.has(taskId)) taskWaiters.set(taskId, new Set());
     taskWaiters.get(taskId).add(finish);
 
-    const pollTimer = setInterval(() => {
-      const tasks = loadInbox();
-      const found = tasks.find((t) => t.id === taskId);
-      if (found && found.state !== "TASK_STATE_WORKING") {
-        finish(found);
-      }
-    }, 250);
+    const pollTimer = setInterval(async () => {
+      if (settled) return;
+      try {
+        const raw = await fs.promises.readFile(INBOX_PATH, "utf8");
+        const parsed = JSON.parse(raw);
+        const tasks = parsed && Array.isArray(parsed.tasks) ? parsed.tasks : [];
+        const found = tasks.find((t) => t.id === taskId);
+        if (found && found.state !== "TASK_STATE_WORKING") {
+          finish(found);
+        }
+      } catch {}
+    }, 1000);
 
     const timeoutTimer = setTimeout(() => {
       const tasks = loadInbox();
@@ -878,6 +1031,21 @@ function authenticateInboundToken(suppliedToken, config) {
  * 處理 Inbound A2A JSON-RPC 請求。
  */
 async function handleInboundRpc(req, res) {
+  const remoteIp = req.socket.remoteAddress || "unknown";
+  if (isAuthRateLimited(remoteIp)) {
+    sendJson(
+      res,
+      429,
+      {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32029, message: "Too Many Requests: 認證失敗次數過多，請稍後再試" },
+      },
+      { "Retry-After": "60" }
+    );
+    return;
+  }
+
   const config = loadConfig();
   const authHeader = req.headers.authorization || "";
   const match = /^Bearer\s+(.+)$/i.exec(authHeader);
@@ -885,6 +1053,7 @@ async function handleInboundRpc(req, res) {
 
   const auth = authenticateInboundToken(suppliedToken, config);
   if (!auth.ok) {
+    recordAuthFailure(remoteIp);
     sendJson(res, 401, {
       jsonrpc: "2.0",
       id: null,
@@ -892,6 +1061,7 @@ async function handleInboundRpc(req, res) {
     });
     return;
   }
+  clearAuthFailures(remoteIp);
 
   let rpc;
   try {
@@ -920,6 +1090,16 @@ async function handleInboundRpc(req, res) {
       return;
     }
 
+    const existingTasks = loadInbox();
+    if (message.taskId && existingTasks.some((t) => t.id === message.taskId)) {
+      sendJson(res, 200, {
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32602, message: `任務 ID 已存在：${message.taskId}` },
+      });
+      return;
+    }
+
     const now = new Date().toISOString();
     const task = {
       id: message.taskId || `task-${crypto.randomUUID().slice(0, 12)}`,
@@ -933,9 +1113,8 @@ async function handleInboundRpc(req, res) {
       fromPeer: auth.peerName,
     };
 
-    const tasks = loadInbox();
-    tasks.push(task);
-    saveInbox(tasks);
+    existingTasks.push(task);
+    saveInbox(existingTasks);
     notifyNewTaskWaiters();
 
     // 若啟用 ACP 自動即時回覆，背景立即觸發處理
@@ -969,7 +1148,7 @@ async function handleInboundRpc(req, res) {
     const taskId = params.id;
     const tasks = loadInbox();
     const found = tasks.find((t) => t.id === taskId);
-    if (!found) {
+    if (!found || (found.fromPeer && found.fromPeer !== auth.peerName)) {
       sendJson(res, 200, {
         jsonrpc: "2.0",
         id,
@@ -989,7 +1168,7 @@ async function handleInboundRpc(req, res) {
     const taskId = params.id;
     const tasks = loadInbox();
     const idx = tasks.findIndex((t) => t.id === taskId);
-    if (idx === -1) {
+    if (idx === -1 || (tasks[idx].fromPeer && tasks[idx].fromPeer !== auth.peerName)) {
       sendJson(res, 200, {
         jsonrpc: "2.0",
         id,
@@ -1024,10 +1203,21 @@ async function handleInboundRpc(req, res) {
 async function handleHttpRequest(req, res) {
   const urlObj = new URL(req.url || "/", "http://127.0.0.1");
   const pathname = urlObj.pathname;
+  const effectivePort = serverState.listening && serverState.listenPort ? serverState.listenPort : null;
 
-  // 本機瀏覽器開啟根路徑時，自動導向 /setup 管理控制台
-  if (req.method === "GET" && pathname === "/" && isLoopbackAddress(req.socket.remoteAddress)) {
-    res.writeHead(302, { Location: "/setup", "Cache-Control": "no-store" });
+  // 本機瀏覽器開啟根路徑時，自動導向 /setup 管理控制台（同步驗證 Host 防 DNS Rebinding）
+  if (
+    req.method === "GET" &&
+    pathname === "/" &&
+    isLoopbackAddress(req.socket.remoteAddress) &&
+    isAllowedLocalHostHeader(req, effectivePort)
+  ) {
+    res.writeHead(302, {
+      Location: "/setup",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "X-Frame-Options": "DENY",
+    });
     res.end();
     return;
   }
@@ -1108,14 +1298,41 @@ async function handleHttpRequest(req, res) {
       sendJson(res, 403, { error: "Forbidden: 設定介面僅限本機（127.0.0.1 / ::1）存取" });
       return;
     }
+    if (!isAllowedLocalHostHeader(req, effectivePort)) {
+      sendJson(res, 403, { error: "Forbidden: 不允許的 Host 標頭（DNS Rebinding 防護）" });
+      return;
+    }
 
     if (req.method === "GET" && pathname === "/setup") {
       res.writeHead(200, {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
+        "X-Frame-Options": "DENY",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "Content-Security-Policy": SETUP_CSP,
       });
-      res.end(renderSetupHtml());
+      res.end(renderSetupHtml(SETUP_CSRF_TOKEN));
       return;
+    }
+
+    // 所有 /api/* 端點強制驗證 Origin / Sec-Fetch-Site 與隨機 CSRF Token
+    if (!isAllowedLocalOrigin(req)) {
+      sendJson(res, 403, { error: "Forbidden: 不允許的跨站 Origin 請求" });
+      return;
+    }
+    const providedCsrf = String(req.headers["x-agy-setup-token"] || "");
+    if (!safeTokenEquals(providedCsrf, SETUP_CSRF_TOKEN)) {
+      sendJson(res, 403, { error: "Forbidden: 缺少或無效的 X-AGY-Setup-Token（CSRF 防護）" });
+      return;
+    }
+
+    if (req.method === "POST" && (pathname === "/api/setup" || pathname === "/api/peers")) {
+      const contentType = String(req.headers["content-type"] || "").toLowerCase();
+      if (!contentType.includes("application/json")) {
+        sendJson(res, 415, { error: "Unsupported Media Type: 必須使用 application/json" });
+        return;
+      }
     }
 
     if (req.method === "GET" && pathname === "/api/setup") {
@@ -1173,10 +1390,17 @@ async function handleHttpRequest(req, res) {
         sendJson(res, 400, { error: "Peer URL 為必填" });
         return;
       }
+      let safeUrl;
+      try {
+        safeUrl = validateOutboundUrl(url);
+      } catch (err) {
+        sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+        return;
+      }
 
       const config = loadConfig();
       const existing = config.peers[name] ? { ...config.peers[name] } : {};
-      existing.url = url;
+      existing.url = safeUrl;
       const rpcPathRaw = typeof body.rpcPath === "string" ? body.rpcPath.trim() : "";
       existing.rpcPath = rpcPathRaw ? (rpcPathRaw.startsWith("/") ? rpcPathRaw : `/${rpcPathRaw}`) : DEFAULT_RPC_PATH;
       const cardPathRaw = typeof body.cardPath === "string" ? body.cardPath.trim() : "";
@@ -1287,11 +1511,20 @@ async function handleHttpRequest(req, res) {
         config.inbound.blockingWaitMs = Math.round(waitNum);
       }
 
-      // 更新 agy ACP 自動回覆設定
+      // 更新 agy ACP 自動回覆設定（禁止透過 Web API 修改 agyPath 以防 RCE）
       if (body.autoReply && typeof body.autoReply === "object") {
         const ar = body.autoReply;
+        if (typeof ar.agyPath === "string") {
+          const requestedPath = ar.agyPath.trim();
+          const currentPath = String(config.autoReply.agyPath || "").trim();
+          if (requestedPath !== currentPath) {
+            sendJson(res, 403, {
+              error: "基於安全考量，agyPath 不可透過 Web API 修改，請手動編輯本機 peers.json",
+            });
+            return;
+          }
+        }
         if (typeof ar.enabled === "boolean") config.autoReply.enabled = ar.enabled;
-        if (typeof ar.agyPath === "string") config.autoReply.agyPath = ar.agyPath.trim();
         if (typeof ar.workspace === "string") config.autoReply.workspace = ar.workspace.trim();
         if (typeof ar.model === "string") config.autoReply.model = ar.model.trim();
         if (typeof ar.effort === "string") config.autoReply.effort = ar.effort.trim();
@@ -1308,9 +1541,16 @@ async function handleHttpRequest(req, res) {
 
       // 向後相容：僅當請求明確帶有 peerUrl 時才更新 defaultPeer
       if (typeof body.peerUrl === "string" && body.peerUrl.trim().length > 0) {
+        let safePeerUrl;
+        try {
+          safePeerUrl = validateOutboundUrl(body.peerUrl);
+        } catch (err) {
+          sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+          return;
+        }
         const peerName = config.defaultPeer || "openclaw";
         const peer = config.peers[peerName] ? { ...config.peers[peerName] } : {};
-        peer.url = body.peerUrl.trim().replace(/\/+$/, "");
+        peer.url = safePeerUrl;
         if (typeof body.peerRpcPath === "string" && body.peerRpcPath.trim().length > 0) {
           const p = body.peerRpcPath.trim();
           peer.rpcPath = p.startsWith("/") ? p : `/${p}`;
@@ -1359,6 +1599,10 @@ function startInboundServer() {
         }
       });
     });
+
+    server.headersTimeout = 15000;
+    server.keepAliveTimeout = 30000;
+    server.requestTimeout = 330000;
 
     server.on("error", (err) => {
       if (err && err.code === "EADDRINUSE") {
@@ -1624,7 +1868,7 @@ async function handleConfigurePeer(args) {
   const existing = config.peers[peerName] ? { ...config.peers[peerName] } : {};
 
   if (typeof args.url === "string" && args.url.trim().length > 0) {
-    existing.url = args.url.trim().replace(/\/+$/, "");
+    existing.url = validateOutboundUrl(args.url);
   }
   if (typeof args.rpc_path === "string" && args.rpc_path.trim().length > 0) {
     const p = args.rpc_path.trim();
