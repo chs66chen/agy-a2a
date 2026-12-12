@@ -62,7 +62,7 @@ agy-a2a/
 │   ├── acp_client.mjs        # Persistent agy acp stdio client
 │   ├── setup_ui.mjs          # Local Web Setup Console HTML generator
 │   ├── dashboard.html        # Bundled self-contained MCP App dashboard
-│   └── test_a2a_mcp.mjs      # 58-case end-to-end, security, migration & i18n test suite
+│   └── test_a2a_mcp.mjs      # 66-case end-to-end, security, migration & i18n test suite
 └── app/                      # MCP App dashboard source & build script
     ├── package.json
     ├── build.mjs
@@ -164,7 +164,7 @@ Built-in safeguards:
 - **Hardened Setup Console (DNS Rebinding / CSRF / Clickjacking / Reverse Proxy)**: `/setup` and `/api/*` require **direct** loopback connections (`127.0.0.1` / `::1`; requests carrying `Forwarded` / `X-Forwarded-For` etc. receive `403`) and strict local `Host` headers. All `/api/*` calls enforce `Origin`/`Sec-Fetch-Site`, a per-launch `X-AGY-Setup-Token`, and `application/json`, plus `X-Frame-Options: DENY` and a per-request CSP `nonce` (no `script-src 'unsafe-inline'`).
 - **Web API `agyPath` Lockdown**: `autoReply.agyPath` is read-only in `/setup` and blocked from changes via `POST /api/setup`. Running Node scripts (`.js`/`.mjs`/`.cjs`) as `agyPath` is disallowed by default.
 - **Per-Peer Task & Session Isolation**: `GetTask`/`CancelTask` verify `fromPeer` ownership, `SendMessage` rejects duplicate `taskId` values, and ACP sessions are isolated under `${fromPeer}:${contextId}`.
-- **SSRF, Rate Limiting & File Permissions**: Outbound URLs allow only `http:`/`https:`, block common cloud metadata hosts, and refuse `3xx` redirects (`redirect: "manual"`). Repeated Inbound `401` failures trigger `429 Too Many Requests`. Sensitive files use mode `0o600` on supported platforms, and `inbox.json` caps stored `tasks` at 500 entries.
+- **SSRF, Rate Limiting & File Permissions**: Outbound URLs allow only `http:`/`https:`, block common cloud metadata hosts, and refuse `3xx` redirects (`redirect: "manual"`). Repeated Inbound `401` failures trigger `429 Too Many Requests`. Sensitive files use mode `0o600` on supported platforms, and `inbox.json` caps stored `tasks` at 200 entries / 4 MB with per-peer fair quotas.
 - **Anti-Recursion & Permission Isolation (Prompt-Injection Defense)**: Injects `OPENCLAW_A2A_INBOUND_DISABLED=1` and `AGY_A2A_ACP_CHILD=1` into the `agy acp` child process, where this plugin exposes **no MCP tools or resources**, and automatically rejects/cancels reverse permission requests in unattended mode.
 - **Separate Per-Peer Inbound / Outbound Tokens**: Duplicate inbound tokens or the same token used in both directions trigger warnings in `/setup` and `a2a_server_status`.
 - **Source IP Allowlist**: Global `inbound.allowedCidrs` (LAN/VPN only by default) plus per-peer `allowedCidrs`; warnings are raised for `0.0.0.0` binding, public IP interfaces, or overly broad allowlists.
@@ -210,7 +210,7 @@ Default bind address: `0.0.0.0:9999` (configurable via `inbound.host` / `inbound
 
 ## Testing & Rebuilding the Dashboard
 
-### Run End-to-End, Security & Migration Tests (42 Cases)
+### Run End-to-End, Security & Migration Tests (66 Cases)
 
 ```bash
 node server/test_a2a_mcp.mjs

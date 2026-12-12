@@ -8,6 +8,33 @@
 
 ---
 
+## [v1.9.0] - 2026-12-12
+
+### 複審修復（N1–N12）
+- **N1 / N9 徹底移除 MCP 工具與網址中的 `/setup` 金鑰**：`a2a_app_state` 不再回傳 `setupUnlockUrl`，`GET /setup` 移除 `?key=` 解鎖；側邊欄看板僅開啟純淨 `/setup`，由使用者貼上本機 `peers.json.setup-key` 解鎖。
+- **N2 金鑰檔所有權保護**：只有成功監聽並寫入 `peers.json.setup-key` 的主要實例（且內容比對相符時）才會在結束時刪除金鑰檔，避免次要或 ACP 子程序實例誤刪。
+- **N3 自動回覆追問競態防護**：新增 `activeAutoReplyTasks` 與 `turnSeq` 輪次序號；背景自動回覆執行中收到追問時回傳 `-32004`，防止兩輪回覆錯位丟失。
+- **N4 / N10 收件匣每 Peer 公平配額與 O(n) 裁減**：依各 Peer 計算公平上限，優先淘汰超額最多 Peer 的最舊非處理中任務，並以預估位元組數一次裁減後只序列化一次。
+- **N5 損毀偵測加鎖與重讀**：維持「備份後自動重建」，於判定 `peers.json` / `inbox.json` 損毀前先取得跨程序檔案鎖並等待 25ms 重讀一次，防範外部編輯器存檔瞬間誤判。
+- **N6 連線數超額改回 `HTTP 503` 並可設定**：超過每來源 IP 連線上限（`inbound.maxConnsPerIp`，預設 `8`，可於 `/setup` 調整 `1–256`）時回應 `HTTP 503 Service Unavailable`（`Retry-After: 5`）後關閉。
+- **N7 私有每 Peer 隔離工作區**：預設工作區改為設定目錄下 `.acp-workspaces/<peer>`（非 Windows 強制驗證 `0o700`、非符號連結、擁有者為本人），不再使用共用 `/tmp`。
+- **N8 解鎖限流不封鎖本機合法金鑰**：`/api/setup-unlock` 改用獨立 `setupUnlockLimiter`，驗證合法金鑰一律放行並重置計數器。
+- **N11 人工模式長 TTL**：未顯式指定 `AGY_A2A_TASK_TTL_SEC` 時，人工回覆模式至少保留 `3600` 秒 TTL，避免 10 分鐘即誤判過期。
+- **N12 文件數字校正**：統一更新 `README.md`、`README.en.md`、`docs/INSTALL.md`、`docs/INSTALL.en.md` 的測試數量（**66**）與收件匣上限（`200` 筆 / `4 MB`）。
+
+### 殘餘規格、安全與測試強化（M2–M5 / M10 / H2 / S1 / L1–L11）
+- **M2**：`SendMessage` 拒絕由客戶端指定不存在的新 `taskId`（回 `-32001`）。
+- **M3**：Agent Card `securitySchemes` 對齊 A2A v1.0 `httpAuthSecurityScheme` 與 `securityRequirements`。
+- **M4**：驗證 `A2A-Version` 標頭，不支援版本回傳 `-32009`。
+- **M5**：`a2a_inbox_reply` 拒絕覆寫已處於終態的任務。
+- **M10**：`a2a_discover` 失敗時不再將遠端 HTTP 回應本文放入錯誤訊息（保留相容欄位 `text` 與 `untrustedText`）。
+- **H2**：啟用自動回覆且為 `mode: "auto"` 時，新增 `AUTO_REPLY_AUTO_MODE` 雙語安全警示。
+- **S1 / 第七節**：新增全域 `unhandledRejection` / `uncaughtExceptionMonitor` 保護；`acp_client.mjs` 新增 `childEpoch` 避免子程序崩潰重置後誤標新世代重用的 `sessionId`。
+- **L1 / L2 / L4 / L5 / L9 / L11**：新增 `isPrivateLanOrVpnCidr()` 嚴格驗證網段邊界；`0.0.0.0` 不再誤報 `BIND_PUBLIC_ADDRESS`；JSON 解析錯誤不再回顯原始內容；強制驗證 `jsonrpc: "2.0"`；`contextSessions` 加上 LRU 上限 `200`；遠端 JSON-RPC 錯誤訊息統一使用標準英文。
+- **M12**：測試套件擴充至 **66 項**（啟用 `--unhandled-rejections=strict`，並補上假 ACP 子程序崩潰 `exit 3`、stdin 關閉、逾時與取消測試），雙語環境皆全數通過。
+
+---
+
 ## [v1.8.0] - 2026-12-12
 
 ### 安全性重大修復（H1–H3）

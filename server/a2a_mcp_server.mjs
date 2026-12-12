@@ -34,7 +34,9 @@ import {
   sha256Hex,
   atomicWriteFile,
   atomicWriteFileSync,
+  sleepSync,
   withFileLock,
+  withFileLockSync,
   SlidingWindowLimiter,
   analyzeNetworkExposure,
   validatePrivateAllowlistCidrs,
@@ -53,7 +55,7 @@ const IS_DAEMON = process.argv.includes("--daemon");
 // ACP 子程序模式：由常駐 agy acp 載入時不啟動 Inbound、不執行遷移，且不提供任何 MCP 工具
 const IS_ACP_CHILD =
   process.env.OPENCLAW_A2A_INBOUND_DISABLED === "1" || process.env.AGY_A2A_ACP_CHILD === "1";
-const PLUGIN_VERSION = "1.8.0";
+const PLUGIN_VERSION = "1.9.0";
 
 // 設定檔與收件匣檔案路徑（可由環境變數覆寫，方便測試與多環境部署）
 const CONFIG_PATH = process.env.OPENCLAW_A2A_CONFIG
@@ -97,6 +99,7 @@ const MAX_RAW_RETURN_BYTES = 16 * 1024;
 const AUTH_RATE_WINDOW_MS = 60 * 1000;
 const ALLOWED_EFFORTS = new Set(["low", "medium", "high", "xhigh", ""]);
 const ALLOWED_MODES = new Set(["auto", "default", "accept-edits", "plan"]);
+const SUPPORTED_A2A_VERSIONS = new Set(["1.0", "0.3"]);
 const TERMINAL_TASK_STATES = new Set([
   "TASK_STATE_COMPLETED",
   "TASK_STATE_FAILED",
@@ -145,23 +148,28 @@ function isSetupAuthenticated(req) {
   return false;
 }
 
+let setupKeyOwnedBySelf = false;
+
 function persistSetupKeyFile() {
   if (IS_ACP_CHILD) return;
   try {
     atomicWriteFileSync(SETUP_KEY_PATH, `${SETUP_ACCESS_KEY}\n`, { mode: 0o600 });
+    setupKeyOwnedBySelf = true;
   } catch (err) {
     process.stderr.write(`[agy-a2a] 寫入本機管理控制台金鑰檔失敗: ${err.message}\n`);
   }
 }
 
 function removeSetupKeyFile() {
+  if (!setupKeyOwnedBySelf) return;
+  setupKeyOwnedBySelf = false;
   try {
-    if (fs.existsSync(SETUP_KEY_PATH)) fs.unlinkSync(SETUP_KEY_PATH);
+    if (!fs.existsSync(SETUP_KEY_PATH)) return;
+    const current = fs.readFileSync(SETUP_KEY_PATH, "utf8").trim();
+    if (safeTokenEquals(current, SETUP_ACCESS_KEY)) {
+      fs.unlinkSync(SETUP_KEY_PATH);
+    }
   } catch {}
-}
-
-function getSetupUnlockUrl(port) {
-  return `http://127.0.0.1:${port}/setup?key=${SETUP_ACCESS_KEY}`;
 }
 
 function buildSetupCsp(nonce) {
@@ -172,12 +180,17 @@ function buildSetupCsp(nonce) {
 let configCache = { key: "", config: null };
 let inboxCache = { key: "", store: null };
 
-// 追蹤各來源 IP 的 401 / 403 認證失敗紀錄與各 Peer 的請求頻率
+// 追蹤各來源 IP 的 401 / 403 認證失敗紀錄、管理控制台解鎖失敗紀錄與各 Peer 的請求頻率
 const authFailureLimiter = new SlidingWindowLimiter(AUTH_RATE_WINDOW_MS, 1000);
+const setupUnlockLimiter = new SlidingWindowLimiter(AUTH_RATE_WINDOW_MS, 32);
 const peerRequestLimiter = new SlidingWindowLimiter(60 * 1000, 1000);
+// 追蹤背景自動回覆執行中的任務 ID，避免追問同時觸發兩輪自動回覆造成競態
+const activeAutoReplyTasks = new Set();
 
-// 常駐 ACP Client 實例（供自動即時回覆使用）
-const acpClient = new AgyAcpClient();
+// 常駐 ACP Client 實例（供自動即時回覆使用；預設工作區置於設定目錄下 0o700 私有資料夾）
+const acpClient = new AgyAcpClient({
+  workspaceRoot: path.join(path.dirname(CONFIG_PATH), ".acp-workspaces"),
+});
 
 // 本機 Inbound Server 執行狀態
 const serverState = {
@@ -503,6 +516,16 @@ function buildSecurityWarnings(config) {
       messages,
     });
   }
+  if (config.autoReply && config.autoReply.enabled && config.autoReply.mode === "auto") {
+    const messages = formatSecurityWarningPair("AUTO_REPLY_AUTO_MODE", {});
+    warnings.push({
+      level: "warn",
+      code: "AUTO_REPLY_AUTO_MODE",
+      params: {},
+      message: messages[loc],
+      messages,
+    });
+  }
   return warnings;
 }
 
@@ -600,18 +623,32 @@ function loadRawConfig({ throwOnIoError = false } = {}) {
   let parsed;
   try {
     parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new TypeError("InvalidRootType");
+    }
   } catch (err) {
     if (IS_ACP_CHILD) {
       return migrateConfigObject({}).config;
     }
-    return repairCorruptConfigFile(raw, err instanceof Error ? err.name : "SyntaxError");
-  }
-
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    if (IS_ACP_CHILD) {
-      return migrateConfigObject({}).config;
-    }
-    return repairCorruptConfigFile(raw, "InvalidRootType");
+    const reason = err instanceof TypeError ? "InvalidRootType" : err instanceof Error ? err.name : "SyntaxError";
+    // N5：在跨程序檔案鎖內等待 25ms 後重讀一次，避免外部編輯器存檔瞬間觸發誤判備份重建
+    return withFileLockSync(CONFIG_PATH, () => {
+      sleepSync(25);
+      let retryRaw = raw;
+      try {
+        retryRaw = fs.readFileSync(CONFIG_PATH, "utf8");
+        if (!retryRaw.trim()) return migrateConfigObject({}).config;
+        const retryParsed = JSON.parse(retryRaw);
+        if (retryParsed && typeof retryParsed === "object" && !Array.isArray(retryParsed)) {
+          return migrateConfigObject(retryParsed).config;
+        }
+      } catch (retryErr) {
+        if (retryErr && retryErr.code === "ENOENT") {
+          return migrateConfigObject({}).config;
+        }
+      }
+      return repairCorruptConfigFile(retryRaw, reason);
+    });
   }
 
   return migrateConfigObject(parsed).config;
@@ -794,20 +831,7 @@ function loadInboxStore({ bypassCache = false, throwOnIoError = false } = {}) {
     const raw = fs.readFileSync(INBOX_PATH, "utf8");
     const parsed = raw.trim() ? JSON.parse(raw) : {};
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      if (!IS_ACP_CHILD) {
-        const backupPath = `${INBOX_PATH}.corrupt-${Date.now()}-${crypto.randomBytes(2).toString("hex")}`;
-        try {
-          atomicWriteFileSync(backupPath, raw, { mode: 0o600 });
-          atomicWriteFileSync(
-            INBOX_PATH,
-            `${JSON.stringify({ schemaVersion: 2, tasks: [], outbound: [], contextMap: {} })}\n`,
-            { mode: 0o600 }
-          );
-          inboxCache = { key: "", store: null };
-          process.stderr.write(`[agy-a2a] 偵測到 inbox.json 結構損毀，已備份至 ${path.basename(backupPath)} 並重建\n`);
-        } catch {}
-      }
-      return { tasks: [], outbound: [], contextMap: {} };
+      throw new TypeError("InvalidRootType");
     }
     const { inbox } = migrateInboxObject(parsed);
     const loaded = {
@@ -825,20 +849,39 @@ function loadInboxStore({ bypassCache = false, throwOnIoError = false } = {}) {
     };
   } catch (err) {
     if (err && err.code === "ENOENT") return { tasks: [], outbound: [], contextMap: {} };
-    if (err instanceof SyntaxError && !IS_ACP_CHILD) {
-      const backupPath = `${INBOX_PATH}.corrupt-${Date.now()}-${crypto.randomBytes(2).toString("hex")}`;
-      try {
-        const raw = fs.readFileSync(INBOX_PATH, "utf8");
-        atomicWriteFileSync(backupPath, raw, { mode: 0o600 });
-        atomicWriteFileSync(
-          INBOX_PATH,
-          `${JSON.stringify({ schemaVersion: 2, tasks: [], outbound: [], contextMap: {} })}\n`,
-          { mode: 0o600 }
-        );
-        inboxCache = { key: "", store: null };
-        process.stderr.write(`[agy-a2a] 偵測到 inbox.json 損毀，已備份至 ${path.basename(backupPath)} 並重建\n`);
-      } catch {}
-      return { tasks: [], outbound: [], contextMap: {} };
+    if ((err instanceof SyntaxError || err instanceof TypeError) && !IS_ACP_CHILD) {
+      return withFileLockSync(INBOX_PATH, () => {
+        sleepSync(25);
+        let retryRaw = "";
+        try {
+          retryRaw = fs.readFileSync(INBOX_PATH, "utf8");
+          const retryParsed = retryRaw.trim() ? JSON.parse(retryRaw) : {};
+          if (retryParsed && typeof retryParsed === "object" && !Array.isArray(retryParsed)) {
+            const { inbox } = migrateInboxObject(retryParsed);
+            return {
+              tasks: inbox.tasks,
+              outbound: inbox.outbound,
+              contextMap: { ...inbox.contextMap },
+            };
+          }
+        } catch (retryErr) {
+          if (retryErr && retryErr.code === "ENOENT") {
+            return { tasks: [], outbound: [], contextMap: {} };
+          }
+        }
+        const backupPath = `${INBOX_PATH}.corrupt-${Date.now()}-${crypto.randomBytes(2).toString("hex")}`;
+        try {
+          atomicWriteFileSync(backupPath, retryRaw, { mode: 0o600 });
+          atomicWriteFileSync(
+            INBOX_PATH,
+            `${JSON.stringify({ schemaVersion: 2, tasks: [], outbound: [], contextMap: {} })}\n`,
+            { mode: 0o600 }
+          );
+          inboxCache = { key: "", store: null };
+          process.stderr.write(`[agy-a2a] 偵測到 inbox.json 損毀，已備份至 ${path.basename(backupPath)} 並重建\n`);
+        } catch {}
+        return { tasks: [], outbound: [], contextMap: {} };
+      });
     }
     if (throwOnIoError) {
       throw new Error(`讀取收件匣失敗 (${INBOX_PATH}): ${err.message}`);
@@ -849,16 +892,33 @@ function loadInboxStore({ bypassCache = false, throwOnIoError = false } = {}) {
 }
 
 /**
- * 寫回持久化收件匣 inbox.json（schema v2、精簡 JSON、筆數與位元組上限、原子寫入並同步快取）。
+ * 寫回持久化收件匣 inbox.json（schema v2、精簡 JSON、每 Peer 公平配額與 O(n) 位元組上限裁減、原子寫入並同步快取）。
  */
 async function saveInboxStore(store) {
   const allTasks = Array.isArray(store.tasks) ? store.tasks : [];
   const working = allTasks.filter((t) => t && t.state === "TASK_STATE_WORKING");
   const nonWorking = allTasks.filter((t) => !t || t.state !== "TASK_STATE_WORKING");
-  const keepCount = Math.max(0, MAX_INBOX_TASKS - working.length);
-  let trimmedTasks = [...nonWorking.slice(-keepCount), ...working].slice(-MAX_INBOX_TASKS);
-  let trimmedOutbound = (Array.isArray(store.outbound) ? store.outbound : []).slice(-100);
 
+  // N4：依 Peer 公平配額淘汰非處理中任務，避免單一 Peer 洪泛擠掉其他 Peer 已完成的結果
+  const peerCounts = new Map();
+  for (const t of nonWorking) {
+    const p = (t && t.fromPeer) || "unknown";
+    peerCounts.set(p, (peerCounts.get(p) || 0) + 1);
+  }
+  const distinctPeers = Math.max(1, peerCounts.size);
+  const perPeerCap = Math.max(10, Math.floor(MAX_INBOX_TASKS / distinctPeers));
+
+  const taskBytes = (t) => {
+    try {
+      return Buffer.byteLength(JSON.stringify(t), "utf8") + 1;
+    } catch {
+      return 0;
+    }
+  };
+
+  let keptNonWorking = [...nonWorking];
+  let keptWorking = [...working];
+  let trimmedOutbound = (Array.isArray(store.outbound) ? store.outbound : []).slice(-100);
   const rawCtx = store.contextMap && typeof store.contextMap === "object" ? store.contextMap : {};
   const ctxEntries = Object.entries(rawCtx);
   const trimmedCtx =
@@ -866,29 +926,75 @@ async function saveInboxStore(store) {
       ? Object.fromEntries(ctxEntries.slice(-MAX_CONTEXT_MAP_ENTRIES))
       : rawCtx;
 
-  const encode = () =>
-    `${JSON.stringify({
-      schemaVersion: 2,
-      tasks: trimmedTasks,
-      outbound: trimmedOutbound,
-      contextMap: trimmedCtx,
-    })}\n`;
+  const nonWorkingSizes = keptNonWorking.map(taskBytes);
+  const workingSizes = keptWorking.map(taskBytes);
+  const outboundSizes = trimmedOutbound.map(taskBytes);
+  let estBytes =
+    nonWorkingSizes.reduce((a, b) => a + b, 0) +
+    workingSizes.reduce((a, b) => a + b, 0) +
+    outboundSizes.reduce((a, b) => a + b, 0) +
+    Buffer.byteLength(JSON.stringify(trimmedCtx), "utf8") +
+    128;
 
-  let serialized = encode();
-  // 容量上限防護：優先裁減最舊的已完成/失敗任務與最舊 Outbound 紀錄，保留處理中任務
-  while (Buffer.byteLength(serialized, "utf8") > MAX_INBOX_BYTES) {
-    const nonWorkingIdx = trimmedTasks.findIndex((t) => !t || t.state !== "TASK_STATE_WORKING");
-    if (nonWorkingIdx !== -1) {
-      trimmedTasks.splice(nonWorkingIdx, 1);
-    } else if (trimmedOutbound.length > 0) {
+  // 優先淘汰「超過公平配額且數量最多」Peer 的最舊非處理中任務
+  const removeNonWorkingFairly = () => {
+    if (keptNonWorking.length === 0) return false;
+    let targetPeer = null;
+    let maxOver = 0;
+    for (const [p, c] of peerCounts.entries()) {
+      const over = c - perPeerCap;
+      if (over > maxOver) {
+        maxOver = over;
+        targetPeer = p;
+      }
+    }
+    const idx =
+      targetPeer !== null
+        ? keptNonWorking.findIndex((t) => ((t && t.fromPeer) || "unknown") === targetPeer)
+        : 0;
+    const removeIdx = idx !== -1 ? idx : 0;
+    const [removed] = keptNonWorking.splice(removeIdx, 1);
+    const [removedSize] = nonWorkingSizes.splice(removeIdx, 1);
+    estBytes -= removedSize;
+    const p = (removed && removed.fromPeer) || "unknown";
+    const nextCount = (peerCounts.get(p) || 1) - 1;
+    if (nextCount <= 0) peerCounts.delete(p);
+    else peerCounts.set(p, nextCount);
+    return true;
+  };
+
+  while (keptNonWorking.length + keptWorking.length > MAX_INBOX_TASKS) {
+    if (!removeNonWorkingFairly()) {
+      if (keptWorking.length > 1) {
+        keptWorking.shift();
+        estBytes -= workingSizes.shift() || 0;
+      } else {
+        break;
+      }
+    }
+  }
+
+  // N10：以預先計算的位元組數一次裁減至上限（O(n)），僅於最後序列化一次
+  while (estBytes > MAX_INBOX_BYTES) {
+    if (removeNonWorkingFairly()) continue;
+    if (trimmedOutbound.length > 0) {
       trimmedOutbound.shift();
-    } else if (trimmedTasks.length > 1) {
-      trimmedTasks.shift();
+      estBytes -= outboundSizes.shift() || 0;
+    } else if (keptWorking.length > 1) {
+      keptWorking.shift();
+      estBytes -= workingSizes.shift() || 0;
     } else {
       break;
     }
-    serialized = encode();
   }
+
+  const trimmedTasks = [...keptNonWorking, ...keptWorking];
+  const serialized = `${JSON.stringify({
+    schemaVersion: 2,
+    tasks: trimmedTasks,
+    outbound: trimmedOutbound,
+    contextMap: trimmedCtx,
+  })}\n`;
 
   await atomicWriteFile(INBOX_PATH, serialized, { mode: 0o600 });
   try {
@@ -977,10 +1083,25 @@ function loadInbox() {
 /**
  * 背景執行 `agy acp` 自動即時回覆並更新任務狀態（ACP Session 依 Peer 隔離）。
  */
+/**
+ * 計算有效任務過期時間（毫秒）：
+ * 若未顯式設定 AGY_A2A_TASK_TTL_SEC，人工回覆模式至少給予 3600 秒以避免 10 分鐘即誤判過期（N11）。
+ */
+function getEffectiveTaskTtlMs(config) {
+  if (process.env.AGY_A2A_TASK_TTL_SEC !== undefined && process.env.AGY_A2A_TASK_TTL_SEC !== "") {
+    return envInt("AGY_A2A_TASK_TTL_SEC", config.inbound.taskTtlSec || 600) * 1000;
+  }
+  const baseSec = config.inbound.taskTtlSec || 600;
+  const effectiveSec = config.autoReply && config.autoReply.enabled ? baseSec : Math.max(baseSec, 3600);
+  return effectiveSec * 1000;
+}
+
 async function triggerAutoReply(task) {
   const config = loadConfig();
   if (!config.autoReply || !config.autoReply.enabled) return;
 
+  const expectedTurn = task.turnSeq || 1;
+  activeAutoReplyTasks.add(task.id);
   const contextKey = `${task.fromPeer || "unknown"}:${task.contextId}`;
   const persistedSessionId = loadInboxStore().contextMap[contextKey] || null;
   const peerSecret = getPeerInbound(config.peers[task.fromPeer]).token;
@@ -1005,8 +1126,14 @@ async function triggerAutoReply(task) {
 
     const updated = await mutateInboxStore((store) => {
       const idx = store.tasks.findIndex((t) => t.id === task.id);
-      // 若已被人工回覆或取消，則不覆寫狀態
-      if (idx === -1 || store.tasks[idx].state !== "TASK_STATE_WORKING") return null;
+      // 若已被人工回覆、取消或輪次序號已變更，則不覆寫狀態（N3）
+      if (
+        idx === -1 ||
+        store.tasks[idx].state !== "TASK_STATE_WORKING" ||
+        (store.tasks[idx].turnSeq || 1) !== expectedTurn
+      ) {
+        return null;
+      }
       if (res.sessionId) store.contextMap[contextKey] = res.sessionId;
       Object.assign(store.tasks[idx], {
         state: "TASK_STATE_COMPLETED",
@@ -1027,7 +1154,13 @@ async function triggerAutoReply(task) {
         delete store.contextMap[contextKey];
       }
       const idx = store.tasks.findIndex((t) => t.id === task.id);
-      if (idx === -1 || store.tasks[idx].state !== "TASK_STATE_WORKING") return null;
+      if (
+        idx === -1 ||
+        store.tasks[idx].state !== "TASK_STATE_WORKING" ||
+        (store.tasks[idx].turnSeq || 1) !== expectedTurn
+      ) {
+        return null;
+      }
       Object.assign(store.tasks[idx], {
         state: "TASK_STATE_FAILED",
         replyText: `${tServer(loc, "acpReplyFailedPrefix")}${safeMsg}`,
@@ -1037,6 +1170,8 @@ async function triggerAutoReply(task) {
       return { ...store.tasks[idx] };
     });
     if (updated) notifyTaskWaiters(updated);
+  } finally {
+    activeAutoReplyTasks.delete(task.id);
   }
 }
 
@@ -1515,7 +1650,7 @@ async function handleInboundRpc(req, res, sourceIps = []) {
       sendJson(res, 401, {
         jsonrpc: "2.0",
         id: null,
-        error: { code: -32041, message: "Unauthorized: Bearer token 無效或缺失" },
+        error: { code: -32041, message: "Unauthorized: Invalid or missing Bearer token" },
       });
       return;
     }
@@ -1523,18 +1658,39 @@ async function handleInboundRpc(req, res, sourceIps = []) {
       sendJson(res, 403, {
         jsonrpc: "2.0",
         id: null,
-        error: { code: -32043, message: "Forbidden: 此 Peer 不允許由目前的來源 IP 連線" },
+        error: { code: -32043, message: "Forbidden: Peer connection from this source IP is not allowed" },
       });
       return;
     }
     sendJson(res, 401, {
       jsonrpc: "2.0",
       id: null,
-      error: { code: -32041, message: "Unauthorized: Bearer token 無效或缺失" },
+      error: { code: -32041, message: "Unauthorized: Invalid or missing Bearer token" },
     });
     return;
   }
   const peer = config.peers[auth.peerName] || {};
+
+  // M4：檢查 A2A-Version 標頭並於回應標記支援版本
+  const reqA2aVersion = String(req.headers["a2a-version"] || "").trim();
+  if (reqA2aVersion && !SUPPORTED_A2A_VERSIONS.has(reqA2aVersion)) {
+    req.resume();
+    sendJson(
+      res,
+      200,
+      {
+        jsonrpc: "2.0",
+        id: null,
+        error: {
+          code: -32009,
+          message: `VersionNotSupportedError: Unsupported A2A-Version '${reqA2aVersion.slice(0, 32)}'; supported versions: 1.0, 0.3`,
+        },
+      },
+      { "A2A-Version": "1.0" }
+    );
+    return;
+  }
+  res.setHeader("A2A-Version", "1.0");
 
   let rpc;
   try {
@@ -1545,23 +1701,35 @@ async function handleInboundRpc(req, res, sourceIps = []) {
       sendTooLargeAndClose(req, res, {
         jsonrpc: "2.0",
         id: null,
-        error: { code: -32700, message: `Parse error: ${err.message}` },
+        error: { code: -32700, message: "Parse error: Request body exceeds size limit" },
       });
       return;
     }
+    // L4：不回顯原始 JSON 內容片段
     sendJson(res, 400, {
       jsonrpc: "2.0",
       id: null,
-      error: { code: -32700, message: `Parse error: ${err.message}` },
+      error: { code: -32700, message: "Parse error: Invalid JSON payload" },
     });
     return;
   }
 
-  if (!rpc || typeof rpc !== "object" || Array.isArray(rpc)) {
+  // L5：嚴格驗證 JSON-RPC 2.0 必填欄位
+  if (
+    !rpc ||
+    typeof rpc !== "object" ||
+    Array.isArray(rpc) ||
+    rpc.jsonrpc !== "2.0" ||
+    typeof rpc.method !== "string" ||
+    !rpc.method.trim()
+  ) {
     sendJson(res, 400, {
       jsonrpc: "2.0",
-      id: null,
-      error: { code: -32600, message: "Invalid Request: 必須為單一 JSON-RPC 物件" },
+      id: rpc && typeof rpc === "object" && !Array.isArray(rpc) && rpc.id !== undefined ? rpc.id : null,
+      error: {
+        code: -32600,
+        message: "Invalid Request: Expected JSON-RPC 2.0 object with a non-empty string method",
+      },
     });
     return;
   }
@@ -1628,8 +1796,7 @@ async function handleInboundRpc(req, res, sourceIps = []) {
     }
 
     const maxPending = getLimit(config, "maxPendingTasks", "AGY_A2A_MAX_PENDING");
-    const taskTtlSec = envInt("AGY_A2A_TASK_TTL_SEC", config.inbound.taskTtlSec || 600);
-    const taskTtlMs = taskTtlSec * 1000;
+    const taskTtlMs = getEffectiveTaskTtlMs(config);
     const now = new Date().toISOString();
     let rejection = null;
     let task = null;
@@ -1639,48 +1806,70 @@ async function handleInboundRpc(req, res, sourceIps = []) {
       expiredTasks = expireStaleWorkingTasks(store, taskTtlMs);
       if (taskIdInput) {
         const existingIdx = store.tasks.findIndex((t) => t.id === taskIdInput);
-        if (existingIdx !== -1) {
-          const existing = store.tasks[existingIdx];
-          if (existing.fromPeer !== auth.peerName) {
-            rejection = { status: 200, code: -32001, message: `找不到任務：${taskIdInput}` };
-            return;
-          }
-          if (TERMINAL_TASK_STATES.has(existing.state)) {
-            rejection = {
-              status: 200,
-              code: -32004,
-              message: `任務已結束（${existing.state}），不支援繼續追問：${taskIdInput}`,
-            };
-            return;
-          }
-          // 既有非終態任務：依 A2A v1.0 規格附加追問訊息並保留歷史
-          const history = Array.isArray(existing.history) ? [...existing.history] : [];
-          if (history.length === 0 && existing.text) {
-            history.push({ role: "ROLE_USER", text: existing.text, timestamp: existing.createdAt || now });
-          }
-          history.push({ role: "ROLE_USER", text, timestamp: now });
-          existing.history = history.slice(-MAX_TASK_HISTORY);
-          existing.text = text;
-          existing.replyText = null;
-          existing.state = "TASK_STATE_WORKING";
-          existing.updatedAt = now;
-          task = { ...existing };
+        if (existingIdx === -1) {
+          // M2：不支援由客戶端指定不存在的新 taskId
+          rejection = {
+            status: 200,
+            code: -32001,
+            message: `TaskNotFoundError: Task not found: ${taskIdInput}`,
+          };
           return;
         }
+        const existing = store.tasks[existingIdx];
+        if (existing.fromPeer !== auth.peerName) {
+          rejection = {
+            status: 200,
+            code: -32001,
+            message: `TaskNotFoundError: Task not found: ${taskIdInput}`,
+          };
+          return;
+        }
+        if (TERMINAL_TASK_STATES.has(existing.state)) {
+          rejection = {
+            status: 200,
+            code: -32004,
+            message: `UnsupportedOperationError: Task is in terminal state (${existing.state}): ${taskIdInput}`,
+          };
+          return;
+        }
+        // N3：若自動回覆仍在處理中，拒絕並發追問避免回覆錯位丟失
+        if (activeAutoReplyTasks.has(existing.id)) {
+          rejection = {
+            status: 200,
+            code: -32004,
+            message: `UnsupportedOperationError: Task has an in-flight auto-reply; wait for completion before sending a follow-up: ${taskIdInput}`,
+          };
+          return;
+        }
+        // 既有非終態任務：依 A2A v1.0 規格附加追問訊息、遞增輪次並保留歷史
+        const history = Array.isArray(existing.history) ? [...existing.history] : [];
+        if (history.length === 0 && existing.text) {
+          history.push({ role: "ROLE_USER", text: existing.text, timestamp: existing.createdAt || now });
+        }
+        history.push({ role: "ROLE_USER", text, timestamp: now });
+        existing.history = history.slice(-MAX_TASK_HISTORY);
+        existing.text = text;
+        existing.replyText = null;
+        existing.state = "TASK_STATE_WORKING";
+        existing.turnSeq = (existing.turnSeq || 1) + 1;
+        existing.updatedAt = now;
+        task = { ...existing };
+        return;
       }
       const pending = store.tasks.filter((t) => t.state === "TASK_STATE_WORKING").length;
       if (pending >= maxPending) {
         rejection = {
           status: 429,
           code: -32029,
-          message: `Too Many Requests: 待處理任務已達上限 ${maxPending} 筆，請稍後再試`,
+          message: `Too Many Requests: Pending task limit (${maxPending}) reached; retry later`,
         };
         return;
       }
       task = {
-        id: taskIdInput || `task-${crypto.randomUUID().slice(0, 12)}`,
+        id: `task-${crypto.randomUUID().slice(0, 12)}`,
         contextId: contextIdInput || `ctx-${crypto.randomUUID().slice(0, 12)}`,
         state: "TASK_STATE_WORKING",
+        turnSeq: 1,
         text,
         history: [{ role: "ROLE_USER", text, timestamp: now }],
         replyText: null,
@@ -1743,7 +1932,7 @@ async function handleInboundRpc(req, res, sourceIps = []) {
       sendJson(res, 200, {
         jsonrpc: "2.0",
         id,
-        error: { code: -32001, message: `找不到任務：${taskId}` },
+        error: { code: -32001, message: `TaskNotFoundError: Task not found: ${taskId}` },
       });
       return;
     }
@@ -1761,13 +1950,13 @@ async function handleInboundRpc(req, res, sourceIps = []) {
     const canceled = await mutateInboxStore((store) => {
       const idx = store.tasks.findIndex((t) => t.id === taskId);
       if (idx === -1 || store.tasks[idx].fromPeer !== auth.peerName) {
-        cancelErr = { code: -32001, message: `找不到任務：${taskId}` };
+        cancelErr = { code: -32001, message: `TaskNotFoundError: Task not found: ${taskId}` };
         return null;
       }
       if (TERMINAL_TASK_STATES.has(store.tasks[idx].state)) {
         cancelErr = {
           code: -32002,
-          message: `任務已處於終態（${store.tasks[idx].state}），無法取消：${taskId}`,
+          message: `TaskNotCancelableError: Task is in terminal state (${store.tasks[idx].state}): ${taskId}`,
         };
         return null;
       }
@@ -1779,7 +1968,7 @@ async function handleInboundRpc(req, res, sourceIps = []) {
       sendJson(res, 200, {
         jsonrpc: "2.0",
         id,
-        error: cancelErr || { code: -32001, message: `找不到任務：${taskId}` },
+        error: cancelErr || { code: -32001, message: `TaskNotFoundError: Task not found: ${taskId}` },
       });
       return;
     }
@@ -1797,7 +1986,7 @@ async function handleInboundRpc(req, res, sourceIps = []) {
   sendJson(res, 200, {
     jsonrpc: "2.0",
     id,
-    error: { code: -32601, message: `不支援的 A2A 方法：${String(method).slice(0, 100)}` },
+    error: { code: -32601, message: `Method not found: ${String(method).slice(0, 100)}` },
   });
 }
 
@@ -1830,11 +2019,11 @@ async function readJsonBody(req, res) {
     return body;
   } catch (err) {
     if (err && err.code === "BODY_TOO_LARGE") {
-      sendTooLargeAndClose(req, res, { error: `JSON 格式錯誤：${err.message}` });
+      sendTooLargeAndClose(req, res, { error: "Request body exceeds size limit" });
       return null;
     }
     sendJson(res, 400, {
-      error: `JSON 格式錯誤：${err.message}`,
+      error: "Invalid JSON body",
     });
     return null;
   }
@@ -1939,11 +2128,14 @@ async function handleHttpRequest(req, res) {
       },
       securitySchemes: {
         bearerAuth: {
-          type: "http",
-          scheme: "bearer",
+          httpAuthSecurityScheme: {
+            scheme: "bearer",
+            bearerFormat: "opaque",
+            description: "Peer-specific Bearer token configured in AGY A2A",
+          },
         },
       },
-      security: [{ bearerAuth: [] }],
+      securityRequirements: [{ schemes: { bearerAuth: { list: [] } } }],
       defaultInputModes: ["text/plain"],
       defaultOutputModes: ["text/plain"],
       skills: [
@@ -1995,27 +2187,29 @@ async function handleHttpRequest(req, res) {
         sendJson(res, 403, { error: "Forbidden: 不允許的跨站 Origin 請求" });
         return;
       }
-      if (isAuthRateLimited(effectiveSourceIpsForSetup(remoteIp))) {
-        sendJson(res, 429, { error: "Too Many Requests: 解鎖失敗次數過多，請稍後再試" }, { "Retry-After": "60" });
-        return;
-      }
       const body = await readJsonBody(req, res);
       if (!body) return;
       const providedKey = typeof body.key === "string" ? body.key.trim() : "";
-      if (!providedKey || !safeTokenEquals(providedKey, SETUP_ACCESS_KEY)) {
-        recordAuthFailure(effectiveSourceIpsForSetup(remoteIp));
-        const loc = resolveLocale(loadConfig().locale);
-        sendJson(res, 401, { error: tServer(loc, "errSetupKeyInvalid") });
+      // N8：合法金鑰一律可解鎖並重置計數器，避免遠端透過轉發錯誤嘗試封鎖本機解鎖
+      if (providedKey && safeTokenEquals(providedKey, SETUP_ACCESS_KEY)) {
+        setupUnlockLimiter.reset("local");
+        sendJson(
+          res,
+          200,
+          { ok: true },
+          {
+            "Set-Cookie": `${SETUP_SESSION_COOKIE_NAME}=${SETUP_SESSION_COOKIE_VALUE}; HttpOnly; SameSite=Strict; Path=/`,
+          }
+        );
         return;
       }
-      sendJson(
-        res,
-        200,
-        { ok: true },
-        {
-          "Set-Cookie": `${SETUP_SESSION_COOKIE_NAME}=${SETUP_SESSION_COOKIE_VALUE}; HttpOnly; SameSite=Strict; Path=/`,
-        }
-      );
+      if (setupUnlockLimiter.count("local") >= getAuthRateLimitMax()) {
+        sendJson(res, 429, { error: "Too Many Requests: 解鎖失敗次數過多，請稍後再試" }, { "Retry-After": "60" });
+        return;
+      }
+      setupUnlockLimiter.record("local");
+      const loc = resolveLocale(loadConfig().locale);
+      sendJson(res, 401, { error: tServer(loc, "errSetupKeyInvalid") });
       return;
     }
 
@@ -2024,22 +2218,7 @@ async function handleHttpRequest(req, res) {
       const rawLang = urlObj.searchParams.get("lang") || "";
       const normLang = normalizeLocale(rawLang);
       const initialLang = normLang === "zh-TW" || normLang === "en" ? normLang : "";
-      const queryKey = urlObj.searchParams.get("key") || "";
-
-      if (queryKey && safeTokenEquals(queryKey.trim(), SETUP_ACCESS_KEY)) {
-        const redirectTarget = initialLang ? `/setup?lang=${encodeURIComponent(initialLang)}` : "/setup";
-        res.writeHead(302, {
-          Location: redirectTarget,
-          "Cache-Control": "no-store",
-          "X-Frame-Options": "DENY",
-          "X-Content-Type-Options": "nosniff",
-          "Referrer-Policy": "no-referrer",
-          "Set-Cookie": `${SETUP_SESSION_COOKIE_NAME}=${SETUP_SESSION_COOKIE_VALUE}; HttpOnly; SameSite=Strict; Path=/`,
-        });
-        res.end();
-        return;
-      }
-
+      // N9：移除網址 ?key= 解鎖，避免金鑰進入瀏覽器歷史或系統日誌
       const headers = {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
@@ -2375,6 +2554,14 @@ async function handleHttpRequest(req, res) {
           }
           config.inbound.taskTtlSec = ttl;
         }
+        if (body.maxConnsPerIp !== undefined && body.maxConnsPerIp !== "") {
+          const maxConns = Number(body.maxConnsPerIp);
+          if (!Number.isInteger(maxConns) || maxConns < 1 || maxConns > 256) {
+            fail(tServer(loc, "errInvalidMaxConnsPerIp"));
+            return false;
+          }
+          config.inbound.maxConnsPerIp = maxConns;
+        }
         const limitFields = [
           ["maxPendingTasks", 1, 1000],
           ["maxMessageChars", 256, 1000000],
@@ -2508,17 +2695,28 @@ function startInboundServer() {
     server.requestTimeout = 330000;
     server.maxConnections = envInt("AGY_A2A_MAX_CONNECTIONS", 128);
 
-    // 單一來源 IP 同時連線數上限（防範內網單機開滿閒置連線阻斷正常 Peer）
+    // 單一來源 IP 同時連線數上限（N6：超過上限時回應 HTTP 503 後關閉，而非無聲重置連線）
     const activeConnsByIp = new Map();
-    const maxConnsPerIp = envInt("AGY_A2A_MAX_CONNS_PER_IP", 8);
     server.on("connection", (socket) => {
       const rawAddr = socket.remoteAddress || "unknown";
       const norm = normalizeIp(rawAddr);
       const key = norm ? norm.address : rawAddr;
+      const maxConnsPerIp = Math.max(
+        1,
+        Math.min(256, envInt("AGY_A2A_MAX_CONNS_PER_IP", loadConfig().inbound.maxConnsPerIp || 8))
+      );
       if (!isLoopbackIp(rawAddr)) {
         const cur = activeConnsByIp.get(key) || 0;
         if (cur >= maxConnsPerIp) {
-          socket.destroy();
+          socket.on("error", () => {});
+          const body = JSON.stringify({ error: "Service Unavailable: Per-IP connection limit exceeded" });
+          socket.end(
+            `HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json; charset=utf-8\r\nRetry-After: 5\r\nConnection: close\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`
+          );
+          const dropTimer = setTimeout(() => {
+            try { socket.destroy(); } catch {}
+          }, 200);
+          if (typeof dropTimer.unref === "function") dropTimer.unref();
           return;
         }
         activeConnsByIp.set(key, cur + 1);
@@ -2574,7 +2772,7 @@ function startInboundServer() {
       if (taskExpiryTimer) clearInterval(taskExpiryTimer);
       taskExpiryTimer = setInterval(() => {
         const cfg = loadConfig();
-        const ttlMs = envInt("AGY_A2A_TASK_TTL_SEC", cfg.inbound.taskTtlSec || 600) * 1000;
+        const ttlMs = getEffectiveTaskTtlMs(cfg);
         const hasWorking = loadInbox().some((t) => t && t.state === "TASK_STATE_WORKING");
         if (!hasWorking) return;
         mutateInboxStore((store) => expireStaleWorkingTasks(store, ttlMs))
@@ -2687,7 +2885,8 @@ async function handleDiscover(args) {
 
     const rawText = resp.text;
     if (!resp.ok) {
-      lastError = new Error(`HTTP ${resp.status} (${url}): ${rawText.slice(0, 500)}`);
+      // M10：不將遠端 HTTP 錯誤回應本文放入錯誤訊息，防止洩漏敏感資訊或間接注入
+      lastError = new Error(`HTTP ${resp.status} (${url})`);
       continue;
     }
 
@@ -3182,21 +3381,30 @@ async function handleInboxReply(args = {}) {
 
   const taskId = args.task_id.trim();
   const state = args.state === "failed" ? "TASK_STATE_FAILED" : "TASK_STATE_COMPLETED";
-  const updated = await mutateInboxStore((store) => {
+  const loc = resolveLocale(loadConfig().locale);
+  const outcome = await mutateInboxStore((store) => {
     const idx = store.tasks.findIndex((t) => t.id === taskId);
-    if (idx === -1) return null;
+    if (idx === -1) return { notFound: true };
+    // M5：已處於終態的任務不可被人工回覆覆寫
+    if (TERMINAL_TASK_STATES.has(store.tasks[idx].state)) {
+      return { terminalState: store.tasks[idx].state };
+    }
     Object.assign(store.tasks[idx], {
       state,
       replyText: truncateReply(args.text),
       replyMessageId: `reply-${crypto.randomUUID().slice(0, 12)}`,
       updatedAt: new Date().toISOString(),
     });
-    return { ...store.tasks[idx] };
+    return { task: { ...store.tasks[idx] } };
   });
 
-  if (!updated) {
+  if (outcome.notFound) {
     throw new Error(`找不到收件匣任務：${args.task_id}`);
   }
+  if (outcome.terminalState) {
+    throw new Error(tServer(loc, "errInboxReplyTerminal", { taskId, state: outcome.terminalState }));
+  }
+  const updated = outcome.task;
   notifyTaskWaiters(updated);
 
   return {
@@ -3336,10 +3544,8 @@ async function handleDashboard() {
 
 async function handleAppState() {
   const snapshot = buildDashboardSnapshot();
-  // 僅在 visibility: ["app"] 的工具回傳附帶解鎖 URL，絕不暴露給 LLM 模型上下文
-  const port = snapshot.server.listenPort;
-  const appSnapshot = { ...snapshot, setupUnlockUrl: getSetupUnlockUrl(port) };
-  return makeAppResult(`ok (${snapshot.generatedAt})`, appSnapshot);
+  // N1：絕不將 /setup 解鎖金鑰放入任何 MCP 工具回傳（包含 app 專用工具）
+  return makeAppResult(`ok (${snapshot.generatedAt})`, snapshot);
 }
 
 async function handleAppPingPeer(args = {}) {
@@ -3904,11 +4110,19 @@ function shutdown(reason) {
   process.exit(0);
 }
 
-// 註冊系統終止信號監聽
+// 註冊系統終止信號與全域未處理例外監聽（S1：嚴格模式測試時不吞噬 unhandledRejection）
 process.on("SIGINT", () => shutdown("SIGINT"));
 process.on("SIGTERM", () => shutdown("SIGTERM"));
 process.on("SIGHUP", () => shutdown("SIGHUP"));
 process.on("disconnect", () => shutdown("disconnect"));
+if (process.env.AGY_A2A_STRICT_REJECTIONS !== "1") {
+  process.on("unhandledRejection", (reason) => {
+    process.stderr.write(`[agy-a2a][fatal-guard] Unhandled promise rejection: ${sanitizeError(reason)}\n`);
+  });
+}
+process.on("uncaughtExceptionMonitor", (err) => {
+  process.stderr.write(`[agy-a2a][fatal-guard] Uncaught exception: ${sanitizeError(err)}\n`);
+});
 
 // 啟動前自動遷移舊版設定與收件匣，再啟動 Inbound Server（背景模式與 MCP 模式皆會自動啟動）
 runStartupMigration();

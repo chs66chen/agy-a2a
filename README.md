@@ -62,7 +62,7 @@ agy-a2a/
 │   ├── acp_client.mjs        # 常駐 agy acp stdio Client
 │   ├── setup_ui.mjs          # 本機 Web 管理控制台 HTML 產生器
 │   ├── dashboard.html        # 打包後的自包含 MCP App 看板頁面
-│   └── test_a2a_mcp.mjs      # 58 項端到端、安全防護、遷移與多語系測試套件
+│   └── test_a2a_mcp.mjs      # 66 項端到端、安全防護、遷移與多語系測試套件
 └── app/                      # MCP App 看板前端原始碼與打包工具
     ├── package.json
     ├── build.mjs
@@ -164,7 +164,7 @@ v1.5.0 起設定檔升級為 **schema v2**：取消全域共用 Token，改為�
 - **管理控制台全面防護（DNS Rebinding / CSRF / Clickjacking / 反向代理）**：`/setup` 與 `/api/*` 嚴格限定本機**直連** `127.0.0.1` / `::1`（偵測到 `Forwarded`、`X-Forwarded-For` 等代理標頭一律回 `403`）與本機 `Host` 標頭；所有 `/api/*` 強制驗證 `Origin` / `Sec-Fetch-Site`、隨機 `X-AGY-Setup-Token` 與 `application/json`，並加上 `X-Frame-Options: DENY` 與每次請求隨機 `CSP nonce`（移除 `script-src 'unsafe-inline'`）。
 - **禁止透過 Web API 篡改執行檔路徑**：`autoReply.agyPath` 於 `/setup` 為唯讀且禁止透過 `/api/setup` 修改；預設亦拒絕將 `agyPath` 指向 Node 腳本（`.js`/`.mjs`/`.cjs`）。
 - **多 Peer 任務與 Session 隔離**：`GetTask` / `CancelTask` 強制驗證 `fromPeer` 歸屬權；`SendMessage` 拒絕重複 `taskId`，並以 `${fromPeer}:${contextId}` 隔離各 Peer 的 ACP 對話 Session。
-- **SSRF、速率限制與檔案權限硬化**：Outbound URL 封鎖非 `http/https` 與常見雲端 Metadata 位址且拒絕跟隨 `3xx` 重導向；Inbound `401` 認證失敗超過門檻自動回傳 `429`；敏感設定／紀錄檔於支援平台設為 `0o600` 並限制 `inbox.json` 的 `tasks` 上限（500 筆）。
+- **SSRF、速率限制與檔案權限硬化**：Outbound URL 封鎖非 `http/https` 與常見雲端 Metadata 位址且拒絕跟隨 `3xx` 重導向；Inbound `401` 認證失敗超過門檻自動回傳 `429`；敏感設定／紀錄檔於支援平台設為 `0o600` 並限制 `inbox.json` 上限（200 筆 / 4 MB，含每 Peer 公平配額）。
 - **防遞迴與權限隔離（提示詞注入防護）**：`agy acp` 子程序自動注入 `OPENCLAW_A2A_INBOUND_DISABLED=1` 與 `AGY_A2A_ACP_CHILD=1`，子程序內的本外掛**不提供任何 MCP 工具與資源**，並在無人值守自動回覆時預設拒絕／取消反向權限請求。
 - **每個 Peer 獨立收發 Token**：Inbound（對方 → 本機）與 Outbound（本機 → 對方）分開設定；偵測到重複或收發同一組 Token 時於 `/setup` 與 `a2a_server_status` 顯示警示。
 - **來源 IP 白名單**：全域 `inbound.allowedCidrs`（預設僅內網／VPN）與 Peer 專屬 `allowedCidrs`；監聽 `0.0.0.0`、偵測到公網 IP 介面或白名單過大時自動警示。
@@ -210,7 +210,7 @@ v1.5.0 起設定檔升級為 **schema v2**：取消全域共用 Token，改為�
 
 ## 測試與重新打包看板
 
-### 執行端到端、安全防護與遷移測試（42 項）
+### 執行端到端、安全防護與遷移測試（66 項）
 
 ```bash
 node server/test_a2a_mcp.mjs

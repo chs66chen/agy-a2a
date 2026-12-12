@@ -515,7 +515,8 @@ function bindEvents() {
     syncAutoRefreshTimer();
   });
   document.getElementById("btn-setup")?.addEventListener("click", () => {
-    const targetUrl = state.snapshot?.setupUnlockUrl || state.snapshot?.setupUrl;
+    // N1 / N9：看板只開啟不含金鑰的本機 /setup，由使用者輸入 peers.json.setup-key 解鎖
+    const targetUrl = state.snapshot?.setupUrl;
     if (targetUrl) {
       const sep = targetUrl.includes("?") ? "&" : "?";
       app.openLink({ url: `${targetUrl}${sep}lang=${encodeURIComponent(state.lang)}` }).catch(() => {});

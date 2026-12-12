@@ -8,6 +8,33 @@
 
 ---
 
+## [v1.9.0] - 2026-12-12
+
+### Re-Review Fixes (N1–N12)
+- **N1 / N9 Removed `/setup` key from all MCP outputs & URLs**: `a2a_app_state` no longer returns `setupUnlockUrl`, and `GET /setup` no longer accepts `?key=`. The sidebar opens plain `/setup` and users unlock using `peers.json.setup-key`.
+- **N2 Setup key file ownership**: Only the primary instance that successfully listened and wrote `peers.json.setup-key` deletes it on shutdown (after matching contents), preventing secondary or ACP child instances from removing it.
+- **N3 Follow-up auto-reply race guard**: Added `activeAutoReplyTasks` and `turnSeq`; follow-ups sent while an auto-reply is in flight return `-32004`.
+- **N4 / N10 Per-peer fair inbox quota & O(n) eviction**: Evicts non-working tasks from the peer furthest above its fair share first, using precomputed byte estimates so JSON is serialized once.
+- **N5 File lock + retry on corrupt detection**: Keeps backup-and-rebuild behavior while locking and retrying once after `25ms` before declaring `peers.json` / `inbox.json` corrupt.
+- **N6 Graceful `HTTP 503` on per-IP connection limit**: Returns `HTTP 503 Service Unavailable` (`Retry-After: 5`) before closing; `inbound.maxConnsPerIp` (default `8`, range `1–256`) is configurable in `/setup`.
+- **N7 Private per-peer isolated workspace**: Uses `.acp-workspaces/<peer>` under the config directory (`0o700`, non-symlink, owner-verified on POSIX) instead of shared `/tmp`.
+- **N8 Unlock limiter cannot lock out valid local key**: `/api/setup-unlock` uses a dedicated `setupUnlockLimiter`; submitting the valid key always succeeds and resets the limiter.
+- **N11 Longer TTL for manual-reply mode**: When `AGY_A2A_TASK_TTL_SEC` is unset, manual-reply mode keeps working tasks for at least `3600s`.
+- **N12 Documentation alignment**: Updated test counts (**66**) and inbox limits (`200` entries / `4 MB`) across `README.md`, `README.en.md`, `docs/INSTALL.md`, and `docs/INSTALL.en.md`.
+
+### Residual Spec, Security & Test Fixes (M2–M5 / M10 / H2 / S1 / L1–L11)
+- **M2**: `SendMessage` rejects unknown client-supplied `taskId` with `-32001`.
+- **M3**: Agent Card `securitySchemes` updated to A2A v1.0 `httpAuthSecurityScheme` and `securityRequirements`.
+- **M4**: Validates `A2A-Version` header and returns `-32009` for unsupported versions.
+- **M5**: `a2a_inbox_reply` refuses to overwrite terminal tasks.
+- **M10**: `a2a_discover` omits remote HTTP response bodies from error messages (keeps `text` and `untrustedText` for compatibility).
+- **H2**: Adds bilingual `AUTO_REPLY_AUTO_MODE` warning when `autoReply.enabled` is true with `mode: "auto"`.
+- **S1 / Child-restart taint fix**: Added global `unhandledRejection` / `uncaughtExceptionMonitor` guards; `acp_client.mjs` tracks `childEpoch` so crashed-child errors cannot taint a `sessionId` reused after restart.
+- **L1 / L2 / L4 / L5 / L9 / L11**: Added strict `isPrivateLanOrVpnCidr()` bounds check; `0.0.0.0` no longer triggers `BIND_PUBLIC_ADDRESS`; JSON parse errors stop echoing raw payloads; enforces `jsonrpc: "2.0"`; caps `contextSessions` at `200` (LRU); standardizes remote JSON-RPC error messages in English.
+- **M12**: Expanded suite to **66 tests** running under `--unhandled-rejections=strict`, including real mock ACP crash (`exit 3`), closed stdin, timeout, and cancel tests.
+
+---
+
 ## [v1.8.0] - 2026-12-12
 
 ### High-Severity Fixes (H1–H3)

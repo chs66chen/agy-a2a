@@ -204,6 +204,24 @@ export function isPrivateNetworkIp(ip) {
 }
 
 /**
+ * 嚴格驗證單一 CIDR 是否完全落在私有內網或 VPN 網段內（不可超出 RFC1918 / CGNAT / ULA 邊界）。
+ * 例如 192.168.0.0/8、172.16.0.0/9、100.64.0.0/9 都會回傳 false。
+ */
+export function isPrivateLanOrVpnCidr(cidr) {
+  let p;
+  try {
+    p = parseCidr(cidr);
+  } catch {
+    return false;
+  }
+  if (!isLanOrVpnIp(p.address)) return false;
+  return DEFAULT_ALLOWED_CIDRS.some((base) => {
+    const b = parseCidr(base);
+    return p.family === b.family && p.prefix >= b.prefix && ipInCidrs(p.address, [base]);
+  });
+}
+
+/**
  * 驗證私有來源 IP 白名單（Fail-Closed）：
  * - 全域白名單不可為空
  * - 不允許加入任何非內網 / VPN 或範圍過大的網段
@@ -215,9 +233,7 @@ export function validatePrivateAllowlistCidrs(list, { allowEmpty = false } = {})
   }
   const broad = [];
   for (const c of cidrs) {
-    const p = parseCidr(c);
-    const minPrefix = p.family === 4 ? 8 : 7;
-    if (p.prefix < minPrefix || !isLanOrVpnIp(p.address)) {
+    if (!isPrivateLanOrVpnCidr(c)) {
       broad.push(c);
     }
   }
@@ -853,7 +869,7 @@ export function analyzeNetworkExposure({ host, allowedCidrs = [], interfaces = {
   }
 
   const bindNorm = normalizeIp(bindHost);
-  if (bindNorm && !isPrivateNetworkIp(bindNorm.address)) {
+  if (!bindAll4 && !bindAll6 && bindNorm && !isPrivateNetworkIp(bindNorm.address)) {
     const params = { address: bindNorm.address };
     const messages = formatSecurityWarningPair("BIND_PUBLIC_ADDRESS", params);
     warnings.push({
@@ -875,14 +891,7 @@ export function analyzeNetworkExposure({ host, allowedCidrs = [], interfaces = {
       messages,
     });
   } else {
-    const broad = allowedCidrs.filter((c) => {
-      try {
-        const p = parseCidr(c);
-        return p.prefix < (p.family === 4 ? 8 : 7) || !isLanOrVpnIp(p.address);
-      } catch {
-        return true;
-      }
-    });
+    const broad = allowedCidrs.filter((c) => !isPrivateLanOrVpnCidr(c));
     if (broad.length > 0) {
       const params = { cidrs: broad };
       const messages = formatSecurityWarningPair("ALLOWLIST_INCLUDES_PUBLIC", params);

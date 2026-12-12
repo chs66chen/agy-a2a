@@ -38,6 +38,7 @@ export const DEFAULT_LIMITS = Object.freeze({
   maxMessageChars: 32768,
   peerRateLimitPerMin: 30,
   taskTtlSec: 600,
+  maxConnsPerIp: 8,
 });
 
 const DEFAULT_RPC_PATH = "/a2a/v1";
@@ -134,6 +135,7 @@ export function normalizeConfigV2(input) {
       maxMessageChars: posInt(inb.maxMessageChars, DEFAULT_LIMITS.maxMessageChars),
       peerRateLimitPerMin: posInt(inb.peerRateLimitPerMin, DEFAULT_LIMITS.peerRateLimitPerMin),
       taskTtlSec: posInt(inb.taskTtlSec, DEFAULT_LIMITS.taskTtlSec, 86400),
+      maxConnsPerIp: posInt(inb.maxConnsPerIp, DEFAULT_LIMITS.maxConnsPerIp, 256),
       rejectDuplicateTokens: inb.rejectDuplicateTokens === true,
       allowMcpPeerRegistration: inb.allowMcpPeerRegistration === true,
     },

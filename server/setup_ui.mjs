@@ -1,5 +1,5 @@
 /**
- * AGY A2A 本機 Web 管理控制台（HTML 產生器 v1.8.0）
+ * AGY A2A 本機 Web 管理控制台（HTML 產生器 v1.9.0）
  *
  * 僅供本機直連 loopback（127.0.0.1 / ::1，禁止反向代理存取），並驗證 Host / Origin / CSRF Token 與 CSP nonce：
  * 1. 本機 A2A Port 與所有可用網路位址（VPN / 區網）
@@ -394,6 +394,10 @@ export function renderSetupHtml(csrfToken = "", cspNonce = "", initialLang = "")
           <label for="taskTtlSec" data-i18n="taskTtlSecLabel">處理中任務過期上限（秒，防止卡死 429）</label>
           <input id="taskTtlSec" type="number" min="30" max="86400" placeholder="600" />
         </div>
+        <div>
+          <label for="maxConnsPerIp" data-i18n="maxConnsPerIpLabel">單一來源 IP 並行連線上限（1～256）</label>
+          <input id="maxConnsPerIp" type="number" min="1" max="256" placeholder="8" />
+        </div>
       </div>
       <div class="check-row" style="margin-top:12px;margin-bottom:4px">
         <label><input id="rejectDuplicateTokens" type="checkbox" /> <span data-i18n="rejectDupTokensLabel">封鎖重複 Inbound Token（開啟後：執行期回傳 401、寫入端拒絕重複；預設關閉）</span></label>
@@ -635,7 +639,7 @@ export function renderSetupHtml(csrfToken = "", cspNonce = "", initialLang = "")
     </table>
   </section>
 
-  <footer>AGY A2A v1.8.0 — <span data-i18n="footerLanOnly">僅限 VPN 或受信任內網環境使用</span></footer>
+  <footer>AGY A2A v1.9.0 — <span data-i18n="footerLanOnly">僅限 VPN 或受信任內網環境使用</span></footer>
 </div>
 
 <div id="toast" class="toast"></div>
@@ -665,6 +669,7 @@ const I18N = {
     maxMessageCharsLabel: "單則訊息長度上限（字元）",
     peerRateLimitLabel: "每個 Peer 每分鐘請求上限（預設值）",
     taskTtlSecLabel: "處理中任務過期上限（秒，防止卡死 429）",
+    maxConnsPerIpLabel: "單一來源 IP 並行連線上限（1～256）",
     rejectDupTokensLabel: "封鎖重複 Inbound Token（開啟後：執行期回傳 401、寫入端拒絕重複；預設關閉）",
     allowMcpPeerRegLabel: "允許 MCP 工具新增 Peer 或變更目標 URL（預設關閉）",
     saveSecurityBtn: "儲存白名單與流量限制",
@@ -818,6 +823,7 @@ const I18N = {
     maxMessageCharsLabel: "Max Message Length (chars)",
     peerRateLimitLabel: "Default Rate Limit per Peer (req/min)",
     taskTtlSecLabel: "Working Task Expiry TTL (sec, prevents stuck 429)",
+    maxConnsPerIpLabel: "Max Concurrent Connections per IP (1-256)",
     rejectDupTokensLabel: "Reject duplicate Inbound Tokens (when enabled: runtime returns 401, writes return 409; default OFF)",
     allowMcpPeerRegLabel: "Allow MCP tools to register new peers or change target URLs (default OFF)",
     saveSecurityBtn: "Save Allowlist & Limits",
@@ -1288,6 +1294,7 @@ function renderData(data) {
   setVal("maxMessageChars", data.inbound?.maxMessageChars ?? 32768);
   setVal("peerRateLimitPerMin", data.inbound?.peerRateLimitPerMin ?? 30);
   setVal("taskTtlSec", data.inbound?.taskTtlSec ?? 600);
+  setVal("maxConnsPerIp", data.inbound?.maxConnsPerIp ?? 8);
   document.getElementById("rejectDuplicateTokens").checked = Boolean(data.inbound?.rejectDuplicateTokens);
   document.getElementById("allowMcpPeerRegistration").checked = Boolean(data.inbound?.allowMcpPeerRegistration);
 
@@ -1363,6 +1370,7 @@ async function saveSecurity() {
       maxMessageChars: Number(val("maxMessageChars")),
       peerRateLimitPerMin: Number(val("peerRateLimitPerMin")),
       taskTtlSec: Number(val("taskTtlSec")),
+      maxConnsPerIp: Number(val("maxConnsPerIp")),
       rejectDuplicateTokens: document.getElementById("rejectDuplicateTokens").checked,
       allowMcpPeerRegistration: document.getElementById("allowMcpPeerRegistration").checked,
     }));

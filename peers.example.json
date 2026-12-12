@@ -21,6 +21,7 @@
     "maxMessageChars": 32768,
     "peerRateLimitPerMin": 30,
     "taskTtlSec": 600,
+    "maxConnsPerIp": 8,
     "rejectDuplicateTokens": false,
     "allowMcpPeerRegistration": false
   },

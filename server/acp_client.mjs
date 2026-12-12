@@ -19,6 +19,7 @@ import { spawn } from "node:child_process";
 
 const MAX_SESSION_CHUNK_CHARS = 131072; // 單輪串流回覆上限（128KB）
 const MAX_TAINTED_SESSIONS = 200;
+const MAX_CONTEXT_SESSIONS = 200;
 const ENV_SECRET_NAME_RE = /(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|CREDENTIAL)/i;
 const CHILD_ENV_ALLOWLIST = new Set([
   "PATH",
@@ -102,8 +103,13 @@ export function buildUntrustedPrompt(fromPeer, text, locale = "zh-TW") {
 }
 
 export class AgyAcpClient {
-  constructor() {
+  constructor(options = {}) {
+    this.workspaceRoot =
+      typeof options.workspaceRoot === "string" && options.workspaceRoot.trim()
+        ? options.workspaceRoot.trim()
+        : path.join(os.homedir(), ".agy-a2a-workspaces");
     this.child = null;
+    this.childEpoch = 0;
     this.rl = null;
     this.initialized = false;
     this.initializingPromise = null;
@@ -197,6 +203,7 @@ export class AgyAcpClient {
     this.taintedSessions.clear();
     this.initialized = false;
     this.initializingPromise = null;
+    this.childEpoch += 1;
     if (this.rl) {
       try { this.rl.close(); } catch {}
       this.rl = null;
@@ -229,17 +236,54 @@ export class AgyAcpClient {
   }
 
   /**
-   * 解析 ACP 子程序工作區：未設定或目錄不存在時使用隔離的暫存資料夾，絕不使用伺服器目錄。
+   * 驗證並建立私有目錄（0o700、拒絕符號連結與非本人擁有者）。
    */
-  _resolveWorkspace(cfg) {
+  _ensurePrivateDir(dirPath) {
+    fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+    if (process.platform !== "win32") {
+      const st = fs.lstatSync(dirPath);
+      if (!st.isDirectory() || st.isSymbolicLink()) {
+        throw new Error(`基於安全考量，工作區路徑不可為符號連結或非目錄：${dirPath}`);
+      }
+      if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+        throw new Error(`基於安全考量，工作區目錄擁有者非目前使用者：${dirPath}`);
+      }
+      try {
+        fs.chmodSync(dirPath, 0o700);
+      } catch {}
+    }
+    return dirPath;
+  }
+
+  /**
+   * 解析 ACP 子程序工作區：未設定或目錄不存在時使用每使用者私有目錄（並依 Peer 隔離），絕不使用共用的 /tmp 或伺服器目錄。
+   */
+  _resolveWorkspace(cfg, fromPeer = "") {
     if (cfg && typeof cfg.workspace === "string" && cfg.workspace.trim() && fs.existsSync(cfg.workspace)) {
       return cfg.workspace.trim();
     }
-    const isolated = path.join(os.tmpdir(), "agy-a2a-acp-workspace");
-    try {
-      fs.mkdirSync(isolated, { recursive: true, mode: 0o700 });
-    } catch {}
-    return isolated;
+    const root = this._ensurePrivateDir(this.workspaceRoot);
+    if (!fromPeer) {
+      return root;
+    }
+    const safePeer = String(fromPeer).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48) || "default";
+    return this._ensurePrivateDir(path.join(root, safePeer));
+  }
+
+  /**
+   * 寫入 contextSessions 並維持 LRU 上限（避免長時間運行造成無界成長）。
+   */
+  _setContextSession(contextId, sessionId) {
+    if (!contextId || !sessionId) return;
+    if (this.contextSessions.has(contextId)) {
+      this.contextSessions.delete(contextId);
+    }
+    this.contextSessions.set(contextId, sessionId);
+    while (this.contextSessions.size > MAX_CONTEXT_SESSIONS) {
+      const oldestKey = this.contextSessions.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.contextSessions.delete(oldestKey);
+    }
   }
 
   /**
@@ -497,17 +541,18 @@ export class AgyAcpClient {
   /**
    * 取得或建立指定 contextId 對應的 ACP session，並同步最新設定選項。
    */
-  async ensureSession(contextId, persistedSessionId, cfg) {
+  async ensureSession(contextId, persistedSessionId, cfg, fromPeer = "") {
     if (cfg.continueContext !== false && this.contextSessions.has(contextId)) {
       const existingId = this.contextSessions.get(contextId);
       if (!this.taintedSessions.has(existingId)) {
         await this._applySessionOptions(existingId, cfg);
+        this._setContextSession(contextId, existingId);
         return existingId;
       }
       this.contextSessions.delete(contextId);
     }
 
-    const cwd = this._resolveWorkspace(cfg);
+    const cwd = this._resolveWorkspace(cfg, fromPeer);
     let sessionId = null;
 
     if (cfg.continueContext !== false && persistedSessionId && !this.taintedSessions.has(persistedSessionId)) {
@@ -540,7 +585,7 @@ export class AgyAcpClient {
     await this._applySessionOptions(sessionId, cfg);
 
     if (cfg.continueContext !== false) {
-      this.contextSessions.set(contextId, sessionId);
+      this._setContextSession(contextId, sessionId);
     }
     return sessionId;
   }
@@ -620,7 +665,8 @@ export class AgyAcpClient {
 
   async _runPromptInner({ contextId, taskId, text, persistedSessionId, fromPeer, config, secretEnvNames = [], locale = "zh-TW" }) {
     await this.ensureStarted(config, secretEnvNames);
-    const sessionId = await this.ensureSession(contextId, persistedSessionId, config);
+    const epoch = this.childEpoch;
+    const sessionId = await this.ensureSession(contextId, persistedSessionId, config, fromPeer);
 
     const turnId = crypto.randomUUID();
     this.sessionChunks.set(sessionId, []);
@@ -662,12 +708,15 @@ export class AgyAcpClient {
         stopReason: (result && result.stopReason) || "end_turn",
       };
     } catch (err) {
-      if (err && err.code === "ACP_TIMEOUT") {
+      if (err && err.code === "ACP_TIMEOUT" && this.childEpoch === epoch) {
         try {
           this._sendNotification("session/cancel", { sessionId });
         } catch {}
       }
-      this._taintSession(sessionId, contextId);
+      // 僅在同一個子程序世代標記污染，避免子程序崩潰重置後誤標新世代重用的 sessionId
+      if (this.childEpoch === epoch) {
+        this._taintSession(sessionId, contextId);
+      }
       throw err;
     } finally {
       if (this.activeSessionTurns.get(sessionId) === turnId) {

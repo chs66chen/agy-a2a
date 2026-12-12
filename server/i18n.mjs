@@ -139,6 +139,10 @@ export function formatSecurityWarning(code, params = {}, locale = "zh-TW") {
         ? `Detected ${count} legacy migration backup file(s) containing plaintext tokens. Remove or archive them securely after verifying the upgrade.`
         : `偵測到 ${count} 個舊版遷移備份檔（內含明文 Token），確認升級正常後請於管理控制台清除或妥善封存`;
     }
+    case "AUTO_REPLY_AUTO_MODE":
+      return isEn
+        ? "Auto-reply is enabled in 'auto' mode; incoming A2A messages may trigger autonomous actions. Consider switching to 'plan' mode or disabling auto-reply."
+        : "目前啟用自動回覆且為 auto 模式，對端來訊可能觸發自動執行動作；建議改用唯讀 plan 模式或關閉自動回覆";
     default:
       return String(p.message || code || "");
   }
@@ -190,6 +194,9 @@ export const SERVER_TEXTS = Object.freeze({
     taskExpired: "任務處理逾時（已過期，系統自動釋放額度）",
     taskOrphanExpired: "伺服器重新啟動，先前的未完成任務已標記為失敗",
     errInvalidTaskTtl: "taskTtlSec 必須為 30～86400 的整數",
+    errInvalidMaxConnsPerIp: "maxConnsPerIp 必須為 1～256 的整數",
+    errInboxReplyTerminal: ({ taskId, state }) =>
+      `任務 ${taskId} 已處於終態（${state}），不可覆寫回覆`,
     errMcpPeerRegDisabled:
       "基於安全考量，預設禁止透過 MCP 工具新增 Peer 或變更目標 URL；請改用本機 /setup 管理控制台或手動編輯 peers.json",
     errSetupUnlockRequired: "Unauthorized: 請先輸入本機管理控制台存取金鑰解鎖",
@@ -259,6 +266,9 @@ export const SERVER_TEXTS = Object.freeze({
     taskExpired: "Task expired while working (quota automatically released)",
     taskOrphanExpired: "Server restarted; previous unfinished task was marked as failed",
     errInvalidTaskTtl: "taskTtlSec must be an integer between 30 and 86400",
+    errInvalidMaxConnsPerIp: "maxConnsPerIp must be an integer between 1 and 256",
+    errInboxReplyTerminal: ({ taskId, state }) =>
+      `Task ${taskId} is already in terminal state (${state}) and cannot be overwritten`,
     errMcpPeerRegDisabled:
       "For security, adding new peers or changing target URLs via MCP tools is disabled by default. Use the local /setup console or edit peers.json manually.",
     errSetupUnlockRequired: "Unauthorized: unlock the local admin console with the setup access key first",
