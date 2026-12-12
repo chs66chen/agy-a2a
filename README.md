@@ -1,4 +1,4 @@
-# AGY A2A — Antigravity 雙向多代理外掛（v1.7.1）
+# AGY A2A — Antigravity 雙向多代理外掛（v1.7.2）
 
 **語言 / Language**: 繁體中文 | [English](README.en.md) | [版本紀錄](CHANGELOG.md)
 
@@ -62,7 +62,7 @@ agy-a2a/
 │   ├── acp_client.mjs        # 常駐 agy acp stdio Client
 │   ├── setup_ui.mjs          # 本機 Web 管理控制台 HTML 產生器
 │   ├── dashboard.html        # 打包後的自包含 MCP App 看板頁面
-│   └── test_a2a_mcp.mjs      # 48 項端到端、安全防護、遷移與多語系測試套件
+│   └── test_a2a_mcp.mjs      # 50 項端到端、安全防護、遷移與多語系測試套件
 └── app/                      # MCP App 看板前端原始碼與打包工具
     ├── package.json
     ├── build.mjs

@@ -108,9 +108,14 @@ export function formatSecurityWarning(code, params = {}, locale = "zh-TW") {
       const peers = Array.isArray(p.peers)
         ? p.peers.join(isEn ? ", " : "、")
         : String(p.peers || "");
+      if (p.enforced) {
+        return isEn
+          ? `Peers ${peers} share the same Inbound Token. Duplicate blocking is enabled, so incoming requests using it are rejected with HTTP 401. Rotate distinct tokens for each peer.`
+          : `Peer ${peers} 使用相同的 Inbound Token。目前已啟用重複封鎖，執行期將直接回傳 401 拒絕連線，請為各 Peer 輪替獨立 Token`;
+      }
       return isEn
-        ? `Peers ${peers} share the same Inbound Token, making caller identity ambiguous. Please rotate distinct tokens for each peer.`
-        : `Peer ${peers} 使用相同的 Inbound Token，無法區分來源身分，請為各 Peer 輪替獨立 Token`;
+        ? `Peers ${peers} share the same Inbound Token, making caller identity ambiguous. Rotate distinct tokens for each peer (or enable "Reject duplicate Inbound Tokens" in security settings).`
+        : `Peer ${peers} 使用相同的 Inbound Token，無法區分來源身分，建議為各 Peer 輪替獨立 Token（亦可於安全設定啟用封鎖重複 Token）`;
     }
     case "SAME_TOKEN_BOTH_DIRECTIONS": {
       const peers = Array.isArray(p.peers)
@@ -180,6 +185,8 @@ export const SERVER_TEXTS = Object.freeze({
     errInvalidMode: "autoReply.mode 必須為 auto / default / accept-edits / plan",
     errInvalidTimeoutSec: "autoReply.timeoutSec 必須為 5～600 的整數",
     errInvalidMaxConcurrency: "maxConcurrency 必須為 1～16 的整數",
+    errDuplicateInboundToken: ({ otherPeer }) =>
+      `此 Inbound Token 或環境變數名稱已被 Peer「${otherPeer}」使用，基於安全考量不可重複，請使用獨立 Token`,
     migrateUsage: `AGY A2A 設定升級程式
 
 用法：
@@ -238,6 +245,8 @@ export const SERVER_TEXTS = Object.freeze({
     errInvalidMode: "autoReply.mode must be auto / default / accept-edits / plan",
     errInvalidTimeoutSec: "autoReply.timeoutSec must be an integer between 5 and 600",
     errInvalidMaxConcurrency: "maxConcurrency must be an integer between 1 and 16",
+    errDuplicateInboundToken: ({ otherPeer }) =>
+      `This Inbound Token or env var name is already used by peer '${otherPeer}'. Duplicate inbound tokens are rejected; please use a unique token.`,
     migrateUsage: `AGY A2A Config Migration Tool
 
 Usage:

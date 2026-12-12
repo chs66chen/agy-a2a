@@ -1,5 +1,5 @@
 /**
- * Antigravity A2A 輔助側邊欄即時看板（MCP App 前端 v1.7.1）
+ * Antigravity A2A 輔助側邊欄即時看板（MCP App 前端 v1.7.2）
  *
  * 使用官方 @modelcontextprotocol/ext-apps SDK 與 Antigravity 宿主通訊：
  * - 先註冊 ontoolinput / ontoolresult / onhostcontextchanged，再呼叫 connect()
@@ -14,7 +14,7 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
 
-const app = new App({ name: "Antigravity A2A 看板", version: "1.7.1" }, {});
+const app = new App({ name: "Antigravity A2A 看板", version: "1.7.2" }, {});
 const LANG_STORAGE_KEY = "agy_a2a_dashboard_locale";
 
 const I18N = {

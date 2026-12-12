@@ -1,5 +1,5 @@
 /**
- * AGY A2A 雙向 MCP Server（零依賴 Node.js 實作 v1.7.1）
+ * AGY A2A 雙向 MCP Server（零依賴 Node.js 實作 v1.7.2）
  *
  * 功能特色：
  * 1. Outbound（Antigravity → 遠端代理）：支援 A2A v1.0 JSON-RPC 2.0，
@@ -33,6 +33,7 @@ import {
   safeTokenEquals,
   sha256Hex,
   atomicWriteFile,
+  atomicWriteFileSync,
   withFileLock,
   SlidingWindowLimiter,
   analyzeNetworkExposure,
@@ -52,7 +53,7 @@ const IS_DAEMON = process.argv.includes("--daemon");
 // ACP 子程序模式：由常駐 agy acp 載入時不啟動 Inbound、不執行遷移，且不提供任何 MCP 工具
 const IS_ACP_CHILD =
   process.env.OPENCLAW_A2A_INBOUND_DISABLED === "1" || process.env.AGY_A2A_ACP_CHILD === "1";
-const PLUGIN_VERSION = "1.7.1";
+const PLUGIN_VERSION = "1.7.2";
 
 // 設定檔與收件匣檔案路徑（可由環境變數覆寫，方便測試與多環境部署）
 const CONFIG_PATH = process.env.OPENCLAW_A2A_CONFIG
@@ -383,7 +384,7 @@ function buildSecurityWarnings(config) {
   });
   const hygiene = analyzeTokenHygiene(config);
   for (const group of hygiene.duplicateInbound) {
-    const params = { peers: group };
+    const params = { peers: group, enforced: Boolean(config.inbound.rejectDuplicateTokens) };
     const messages = formatSecurityWarningPair("DUPLICATE_INBOUND_TOKEN", params);
     warnings.push({
       level: "critical",
@@ -440,18 +441,101 @@ function joinUrl(baseUrl, subPath) {
 }
 
 /**
+ * 檢查候選 Peer 的 Inbound Token（解析後明文、設定檔明文或環境變數名稱）是否與其他 Peer 重複。
+ * 命中時回傳衝突的 Peer 名稱，否則回傳 null。
+ */
+function findDuplicateInboundPeer(peers, targetName, candidatePeer) {
+  if (!candidatePeer || typeof candidatePeer !== "object") return null;
+  const candResolved = getPeerInbound(candidatePeer).token;
+  const candInline = typeof candidatePeer.inboundToken === "string" ? candidatePeer.inboundToken.trim() : "";
+  const candEnv = typeof candidatePeer.inboundTokenEnv === "string" ? candidatePeer.inboundTokenEnv.trim() : "";
+
+  for (const [otherName, otherPeer] of Object.entries(peers || {})) {
+    if (otherName === targetName || !otherPeer) continue;
+    const otherResolved = getPeerInbound(otherPeer).token;
+    const otherInline = typeof otherPeer.inboundToken === "string" ? otherPeer.inboundToken.trim() : "";
+    const otherEnv = typeof otherPeer.inboundTokenEnv === "string" ? otherPeer.inboundTokenEnv.trim() : "";
+
+    if (candResolved && otherResolved && safeTokenEquals(candResolved, otherResolved)) return otherName;
+    if (candInline && otherInline && safeTokenEquals(candInline, otherInline)) return otherName;
+    if (candInline && otherResolved && safeTokenEquals(candInline, otherResolved)) return otherName;
+    if (candResolved && otherInline && safeTokenEquals(candResolved, otherInline)) return otherName;
+    if (candEnv && otherEnv && candEnv === otherEnv) return otherName;
+  }
+  return null;
+}
+
+/**
+ * 產生不與其他 Peer 衝突的 256-bit Inbound Token。
+ */
+function generateUniqueInboundToken(peers, targetName) {
+  for (let i = 0; i < 8; i++) {
+    const token = generateSecureToken();
+    if (!findDuplicateInboundPeer(peers, targetName, { inboundToken: token })) return token;
+  }
+  return generateSecureToken();
+}
+
+/**
+ * 將損毀的 peers.json 原子備份後重建為合法預設 schema v2 設定（絕不印出原始檔案內容）。
+ */
+function repairCorruptConfigFile(rawText, reason) {
+  const fresh = migrateConfigObject({}).config;
+  const backupPath = `${CONFIG_PATH}.corrupt-${Date.now()}-${crypto.randomBytes(2).toString("hex")}`;
+  try {
+    atomicWriteFileSync(backupPath, rawText, { mode: 0o600 });
+    atomicWriteFileSync(CONFIG_PATH, `${JSON.stringify(fresh, null, 2)}\n`, { mode: 0o600 });
+    configCache = { key: "", config: null };
+    process.stderr.write(
+      `[agy-a2a] 偵測到 peers.json 損毀（${reason}），已備份至 ${path.basename(backupPath)} 並重建預設設定\n`
+    );
+  } catch (err) {
+    process.stderr.write(
+      `[agy-a2a] peers.json 損毀復原寫檔失敗（${reason}）：${err instanceof Error ? err.message : String(err)}，將暫以預設設定運作\n`
+    );
+  }
+  return fresh;
+}
+
+/**
  * 讀取並正規化原始 peers.json（不套用環境變數覆寫與預設執行檔路徑，供安全寫回使用）。
+ * 遇到 JSON 損毀或非物件結構時，自動備份並重建預設設定，避免程序崩潰。
  */
 function loadRawConfig() {
-  let parsed = {};
+  let raw;
   try {
-    const raw = fs.readFileSync(CONFIG_PATH, "utf8");
-    parsed = raw.trim() ? JSON.parse(raw) || {} : {};
+    raw = fs.readFileSync(CONFIG_PATH, "utf8");
   } catch (err) {
-    if (!err || err.code !== "ENOENT") {
-      throw new Error(`讀取設定檔失敗 (${CONFIG_PATH}): ${err.message}`);
+    if (err && err.code === "ENOENT") {
+      return migrateConfigObject({}).config;
     }
+    process.stderr.write(
+      `[agy-a2a] 讀取設定檔失敗（${err && err.code ? err.code : "IO_ERROR"}），將暫以預設設定運作\n`
+    );
+    return migrateConfigObject({}).config;
   }
+
+  if (!raw.trim()) {
+    return migrateConfigObject({}).config;
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    if (IS_ACP_CHILD) {
+      return migrateConfigObject({}).config;
+    }
+    return repairCorruptConfigFile(raw, err instanceof Error ? err.name : "SyntaxError");
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    if (IS_ACP_CHILD) {
+      return migrateConfigObject({}).config;
+    }
+    return repairCorruptConfigFile(raw, "InvalidRootType");
+  }
+
   return migrateConfigObject(parsed).config;
 }
 
@@ -472,7 +556,7 @@ function loadConfig() {
     if (!err || err.code !== "ENOENT") statKey = "";
   }
 
-  const envSig = `${process.env.OPENCLAW_A2A_PORT || ""}|${process.env.OPENCLAW_A2A_AUTO_REPLY || ""}`;
+  const envSig = `${process.env.OPENCLAW_A2A_PORT || ""}|${process.env.OPENCLAW_A2A_AUTO_REPLY || ""}|${process.env.AGY_A2A_REJECT_DUPLICATE_TOKENS || ""}`;
   const fullKey = statKey ? `${statKey}|${envSig}` : "";
   if (fullKey && configCache.key === fullKey && configCache.config) {
     return configCache.config;
@@ -493,6 +577,9 @@ function loadConfig() {
   const envAutoReply = process.env.OPENCLAW_A2A_AUTO_REPLY;
   if (envAutoReply === "0") config.autoReply.enabled = false;
   else if (envAutoReply === "1") config.autoReply.enabled = true;
+  const envRejectDup = process.env.AGY_A2A_REJECT_DUPLICATE_TOKENS;
+  if (envRejectDup === "1") config.inbound.rejectDuplicateTokens = true;
+  else if (envRejectDup === "0") config.inbound.rejectDuplicateTokens = false;
   if (!config.autoReply.agyPath) config.autoReply.agyPath = DEFAULT_AGY_PATH;
 
   if (fullKey) {
@@ -628,6 +715,22 @@ function loadInboxStore({ bypassCache = false } = {}) {
   try {
     const raw = fs.readFileSync(INBOX_PATH, "utf8");
     const parsed = raw.trim() ? JSON.parse(raw) : {};
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      if (!IS_ACP_CHILD) {
+        const backupPath = `${INBOX_PATH}.corrupt-${Date.now()}-${crypto.randomBytes(2).toString("hex")}`;
+        try {
+          atomicWriteFileSync(backupPath, raw, { mode: 0o600 });
+          atomicWriteFileSync(
+            INBOX_PATH,
+            `${JSON.stringify({ schemaVersion: 2, tasks: [], outbound: [], contextMap: {} }, null, 2)}\n`,
+            { mode: 0o600 }
+          );
+          inboxCache = { key: "", store: null };
+          process.stderr.write(`[agy-a2a] 偵測到 inbox.json 結構損毀，已備份至 ${path.basename(backupPath)} 並重建\n`);
+        } catch {}
+      }
+      return { tasks: [], outbound: [], contextMap: {} };
+    }
     const { inbox } = migrateInboxObject(parsed);
     const loaded = {
       tasks: inbox.tasks,
@@ -644,8 +747,19 @@ function loadInboxStore({ bypassCache = false } = {}) {
     };
   } catch (err) {
     if (err && err.code === "ENOENT") return { tasks: [], outbound: [], contextMap: {} };
-    if (err instanceof SyntaxError) {
-      try { fs.copyFileSync(INBOX_PATH, `${INBOX_PATH}.corrupt-${Date.now()}`); } catch {}
+    if (err instanceof SyntaxError && !IS_ACP_CHILD) {
+      const backupPath = `${INBOX_PATH}.corrupt-${Date.now()}-${crypto.randomBytes(2).toString("hex")}`;
+      try {
+        const raw = fs.readFileSync(INBOX_PATH, "utf8");
+        atomicWriteFileSync(backupPath, raw, { mode: 0o600 });
+        atomicWriteFileSync(
+          INBOX_PATH,
+          `${JSON.stringify({ schemaVersion: 2, tasks: [], outbound: [], contextMap: {} }, null, 2)}\n`,
+          { mode: 0o600 }
+        );
+        inboxCache = { key: "", store: null };
+        process.stderr.write(`[agy-a2a] 偵測到 inbox.json 損毀，已備份至 ${path.basename(backupPath)} 並重建\n`);
+      } catch {}
     }
     process.stderr.write(`[agy-a2a] 讀取收件匣失敗: ${err.message}\n`);
     return { tasks: [], outbound: [], contextMap: {} };
@@ -1209,6 +1323,10 @@ function authenticateInboundToken(suppliedToken, config, sourceIps) {
   if (matches.length === 0) {
     return { ok: false, peerName: null, reason: "invalid" };
   }
+  if (matches.length > 1 && Boolean(config?.inbound?.rejectDuplicateTokens)) {
+    // 啟用 rejectDuplicateTokens 時，執行期偵測到重複 Inbound Token 一律 Fail-Closed 拒絕
+    return { ok: false, peerName: null, reason: "duplicate", ambiguous: true, matchedPeers: matches };
+  }
 
   const checkIps = Array.isArray(sourceIps) ? sourceIps : [sourceIps];
   const permitted = matches.filter((name) => {
@@ -1255,6 +1373,17 @@ async function handleInboundRpc(req, res, sourceIps = []) {
       return;
     }
     recordAuthFailure(effectiveSourceIps);
+    if (auth.reason === "duplicate") {
+      process.stderr.write(
+        `[agy-a2a][security] 已拒絕重複 Inbound Token 連線（衝突 Peer：${(auth.matchedPeers || []).join(", ")}）\n`
+      );
+      sendJson(res, 401, {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32001, message: "Unauthorized: Bearer token 無效或缺失" },
+      });
+      return;
+    }
     if (auth.reason === "cidr") {
       sendJson(res, 403, {
         jsonrpc: "2.0",
@@ -1724,7 +1853,7 @@ async function handleHttpRequest(req, res) {
       const peerName = typeof body.peer === "string" ? body.peer.trim() : "";
       const missing = await mutateConfig((config) => {
         if (!peerName || !config.peers[peerName]) return false;
-        config.peers[peerName].inboundToken = generateSecureToken();
+        config.peers[peerName].inboundToken = generateUniqueInboundToken(config.peers, peerName);
         config.peers[peerName].inboundTokenEnv = "";
         return true;
       });
@@ -1809,10 +1938,26 @@ async function handleHttpRequest(req, res) {
         }
 
         if (body.generateInboundToken === true) {
-          peer.inboundToken = generateSecureToken();
+          peer.inboundToken = generateUniqueInboundToken(config.peers, name);
           peer.inboundTokenEnv = "";
         } else if (isNew && !peer.inboundToken && !peer.inboundTokenEnv) {
-          peer.inboundToken = generateSecureToken();
+          peer.inboundToken = generateUniqueInboundToken(config.peers, name);
+        }
+
+        const touchesInbound =
+          isNew ||
+          body.generateInboundToken === true ||
+          typeof body.inboundToken === "string" ||
+          typeof body.inboundTokenEnv === "string";
+        if (touchesInbound && Boolean(config.inbound.rejectDuplicateTokens)) {
+          const conflictPeer = findDuplicateInboundPeer(config.peers, name, peer);
+          if (conflictPeer) {
+            const loc = resolveLocale(config.locale);
+            sendJson(res, 409, {
+              error: tServer(loc, "errDuplicateInboundToken", { otherPeer: conflictPeer }),
+            });
+            return false;
+          }
         }
 
         if (body.allowedCidrs !== undefined) {
@@ -1965,6 +2110,9 @@ async function handleHttpRequest(req, res) {
             fail(err.message);
             return false;
           }
+        }
+        if (typeof body.rejectDuplicateTokens === "boolean") {
+          config.inbound.rejectDuplicateTokens = body.rejectDuplicateTokens;
         }
         const limitFields = [
           ["maxPendingTasks", 1, 1000],
@@ -2441,11 +2589,11 @@ async function handleConfigurePeer(args) {
       existing.outboundToken = args.outbound_token.trim();
     }
     if (args.generate_inbound_token === true) {
-      existing.inboundToken = generateSecureToken();
+      existing.inboundToken = generateUniqueInboundToken(config.peers, peerName);
       existing.inboundTokenEnv = "";
       notes.push("已產生新的 Inbound Token（明文請至本機 /setup 檢視並提供給對方）");
     } else if (isNew && !existing.inboundToken) {
-      existing.inboundToken = generateSecureToken();
+      existing.inboundToken = generateUniqueInboundToken(config.peers, peerName);
       notes.push("新 Peer 已自動產生 Inbound Token（明文請至本機 /setup 檢視並提供給對方）");
     }
     if (typeof args.description === "string") {
@@ -2539,7 +2687,7 @@ async function handleGenerateToken(args = {}) {
     if (!peerName || !config.peers[peerName]) {
       throw new Error(`找不到 peer「${peerName}」，請指定已設定的 Peer 名稱。`);
     }
-    newToken = generateSecureToken();
+    newToken = generateUniqueInboundToken(config.peers, peerName);
     hadEnv = Boolean(config.peers[peerName].inboundTokenEnv);
     config.peers[peerName].inboundToken = newToken;
     config.peers[peerName].inboundTokenEnv = "";

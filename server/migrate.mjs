@@ -132,6 +132,7 @@ export function normalizeConfigV2(input) {
       maxPendingTasks: posInt(inb.maxPendingTasks, DEFAULT_LIMITS.maxPendingTasks),
       maxMessageChars: posInt(inb.maxMessageChars, DEFAULT_LIMITS.maxMessageChars),
       peerRateLimitPerMin: posInt(inb.peerRateLimitPerMin, DEFAULT_LIMITS.peerRateLimitPerMin),
+      rejectDuplicateTokens: inb.rejectDuplicateTokens === true,
     },
     autoReply: {
       enabled: ar.enabled !== false,
@@ -332,6 +333,9 @@ function migrateOneFile(filePath, migrateFn, { dryRun, backup }) {
         parsed = JSON.parse(rawText);
       } catch (err) {
         throw new Error(`無法解析 ${path.basename(filePath)}：${err.message}`);
+      }
+      if (!isPlainObject(parsed)) {
+        throw new Error(`根結構不是 JSON 物件：${path.basename(filePath)}`);
       }
     }
 

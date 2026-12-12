@@ -8,6 +8,18 @@
 
 ---
 
+## [v1.7.2] - 2026-12-12
+
+### 安全性與可靠性（Security & Reliability）
+- **`peers.json` / `inbox.json` 損毀自動備份重建**：當設定檔（或收件匣）為無效 JSON 或非物件結構（如陣列）時，自動原子備份為 `.corrupt-<timestamp>-<rand>`（`0o600`）並重建合法的預設 `schemaVersion: 2` 檔案，避免程序啟動或執行期直接崩潰；ACP 子程序模式僅回傳記憶體預設值而不寫檔。
+- **可選式重複 Inbound Token 封鎖（`inbound.rejectDuplicateTokens`，預設關閉 `false`）**：啟用後（可於 `/setup` 第 2 區勾選、於 `peers.json` 設定，或透過 `AGY_A2A_REJECT_DUPLICATE_TOKENS=1` 覆寫），執行期偵測到多於一個 Peer 符合同一 Token 時直接回傳 HTTP `401`（並記錄去敏警告），寫入端（`POST /api/peers`）亦檢查解析後 Token、設定檔明文與 `inboundTokenEnv` 環境變數名稱並回傳 HTTP `409`；自動產生與輪替 Token 則一律改用 `generateUniqueInboundToken()`。
+- **雙語警示同步**：更新 `DUPLICATE_INBOUND_TOKEN` 雙語警示文字（依是否啟用封鎖區分提示）並新增 `errDuplicateInboundToken` 雙語錯誤訊息。
+
+### 測試（Tests）
+- 測試套件擴充至 **50 項**（新增 Test 49–50 驗證 `peers.json` 損毀備份重建與重複 Inbound Token 執行期 401 / 寫入端 409）。
+
+---
+
 ## [v1.7.1] - 2026-12-12
 
 ### 安全性強化（Security）

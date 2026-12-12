@@ -1,5 +1,5 @@
 /**
- * AGY A2A 本機 Web 管理控制台（HTML 產生器 v1.7.1）
+ * AGY A2A 本機 Web 管理控制台（HTML 產生器 v1.7.2）
  *
  * 僅供本機直連 loopback（127.0.0.1 / ::1，禁止反向代理存取），並驗證 Host / Origin / CSRF Token 與 CSP nonce：
  * 1. 本機 A2A Port 與所有可用網路位址（VPN / 區網）
@@ -325,6 +325,9 @@ export function renderSetupHtml(csrfToken = "", cspNonce = "", initialLang = "")
           <input id="peerRateLimitPerMin" type="number" min="1" max="10000" placeholder="30" />
         </div>
       </div>
+      <div class="check-row" style="margin-top:12px;margin-bottom:4px">
+        <label><input id="rejectDuplicateTokens" type="checkbox" /> <span data-i18n="rejectDupTokensLabel">封鎖重複 Inbound Token（開啟後：執行期回傳 401、寫入端拒絕重複；預設關閉）</span></label>
+      </div>
       <div class="row" style="margin-top:12px">
         <button class="primary" data-action="save-security" data-i18n="saveSecurityBtn">儲存白名單與流量限制</button>
         <span class="hint" style="margin:0" data-i18n="allowlistImmediateHint">白名單立即生效；非白名單來源的所有請求（含 /health）一律回傳 403。</span>
@@ -561,7 +564,7 @@ export function renderSetupHtml(csrfToken = "", cspNonce = "", initialLang = "")
     </table>
   </section>
 
-  <footer>AGY A2A v1.7.1 — <span data-i18n="footerLanOnly">僅限 VPN 或受信任內網環境使用</span></footer>
+  <footer>AGY A2A v1.7.2 — <span data-i18n="footerLanOnly">僅限 VPN 或受信任內網環境使用</span></footer>
 </div>
 
 <div id="toast" class="toast"></div>
@@ -590,6 +593,7 @@ const I18N = {
     maxPendingTasksLabel: "待處理任務上限（筆）",
     maxMessageCharsLabel: "單則訊息長度上限（字元）",
     peerRateLimitLabel: "每個 Peer 每分鐘請求上限（預設值）",
+    rejectDupTokensLabel: "封鎖重複 Inbound Token（開啟後：執行期回傳 401、寫入端拒絕重複；預設關閉）",
     saveSecurityBtn: "儲存白名單與流量限制",
     allowlistImmediateHint: "白名單立即生效；非白名單來源的所有請求（含 /health）一律回傳 403。",
     backupTitle: "偵測到舊版遷移備份檔（內含明文 Token）",
@@ -740,6 +744,7 @@ const I18N = {
     maxPendingTasksLabel: "Max Pending Tasks",
     maxMessageCharsLabel: "Max Message Length (chars)",
     peerRateLimitLabel: "Default Rate Limit per Peer (req/min)",
+    rejectDupTokensLabel: "Reject duplicate Inbound Tokens (when enabled: runtime returns 401, writes return 409; default OFF)",
     saveSecurityBtn: "Save Allowlist & Limits",
     allowlistImmediateHint: "Changes take effect immediately; non-allowlisted requests (including /health) return 403.",
     backupTitle: "Legacy migration backup files detected (contain plaintext tokens)",
@@ -1207,6 +1212,7 @@ function renderData(data) {
   setVal("maxPendingTasks", data.inbound?.maxPendingTasks ?? 20);
   setVal("maxMessageChars", data.inbound?.maxMessageChars ?? 32768);
   setVal("peerRateLimitPerMin", data.inbound?.peerRateLimitPerMin ?? 30);
+  document.getElementById("rejectDuplicateTokens").checked = Boolean(data.inbound?.rejectDuplicateTokens);
 
   renderPeers(data.peers || []);
 
@@ -1279,6 +1285,7 @@ async function saveSecurity() {
       maxPendingTasks: Number(val("maxPendingTasks")),
       maxMessageChars: Number(val("maxMessageChars")),
       peerRateLimitPerMin: Number(val("peerRateLimitPerMin")),
+      rejectDuplicateTokens: document.getElementById("rejectDuplicateTokens").checked,
     }));
     showToast(t("securitySaved"));
   } catch (err) {

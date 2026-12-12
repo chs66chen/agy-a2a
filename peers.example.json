@@ -19,7 +19,8 @@
     ],
     "maxPendingTasks": 20,
     "maxMessageChars": 32768,
-    "peerRateLimitPerMin": 30
+    "peerRateLimitPerMin": 30,
+    "rejectDuplicateTokens": false
   },
   "autoReply": {
     "enabled": true,

@@ -29,7 +29,7 @@ const SERVER_SCRIPT = path.join(__dirname, "a2a_mcp_server.mjs");
 
 const INITIAL_TOKEN = "test_shared_token_9876543210_abcdef";
 
-const TOTAL_TESTS = 48;
+const TOTAL_TESTS = 50;
 let passCount = 0;
 function pass(label) {
   passCount++;
@@ -334,7 +334,7 @@ async function main() {
       clientInfo: { name: "test-client", version: "0.0.1" },
     });
     assert.equal(initResp.result.serverInfo.name, "antigravity-a2a");
-    assert.equal(initResp.result.serverInfo.version, "1.7.1");
+    assert.equal(initResp.result.serverInfo.version, "1.7.2");
     assert.ok(initResp.result.capabilities.resources, "initialize 必須宣告 resources capability");
     assert.deepEqual((await client.send("ping", {})).result, {});
     pass("initialize 與 ping");
@@ -863,7 +863,7 @@ rl.on("line", (line) => {
       const dashCallResp = await acpClient.send("tools/call", { name: "a2a_dashboard", arguments: {} });
       const dashSc = dashCallResp.result.structuredContent;
       assert.ok(dashSc, "a2a_dashboard 必須回傳 structuredContent");
-      assert.equal(dashSc.version, "1.7.1");
+      assert.equal(dashSc.version, "1.7.2");
       assert.ok(Array.isArray(dashSc.messages) && dashSc.messages.length >= 2);
       assert.equal(JSON.stringify(dashSc).includes(ACP_TOKEN), false, "看板快照絕不可包含 Token 明文");
 
@@ -1824,6 +1824,150 @@ rl.on("line", (line) => {
       assert.ok(dashHtml.includes("lang="), "看板開啟 /setup 時應附帶 ?lang= 參數");
       assert.ok(dashHtml.includes("messages"), "看板應支援讀取後端單一來源 w.messages");
       pass("新版看板資源支援設定頁語系聯動與單一來源警示訊息");
+
+      // 49. peers.json 損毀時自動備份並重建，不 crash（無效 JSON 與非物件 JSON）
+      for (const badPayload of ["{broken json!!!", "[1, 2, 3]"]) {
+        const cDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-a2a-corrupt-"));
+        const cCfg = path.join(cDir, "peers.json");
+        const cInbox = path.join(cDir, "inbox.json");
+        const cPort = await findFreePort();
+        fs.writeFileSync(cCfg, badPayload, "utf8");
+        const cClient = createMcpClient(cCfg, cInbox, cPort, { OPENCLAW_A2A_PORT: String(cPort) });
+        try {
+          await waitForHealth(cPort);
+          const repaired = JSON.parse(fs.readFileSync(cCfg, "utf8"));
+          assert.equal(repaired.schemaVersion, 2, "損毀的 peers.json 必須重建為合法 schema v2");
+          assert.deepEqual(repaired.peers, {});
+          const corruptBackups = fs.readdirSync(cDir).filter((f) => f.startsWith("peers.json.corrupt-"));
+          assert.equal(corruptBackups.length, 1, "損毀復原必須保留 1 份備份檔");
+          assert.equal(fs.readFileSync(path.join(cDir, corruptBackups[0]), "utf8"), badPayload);
+          const cHtml = await (await fetch(`http://127.0.0.1:${cPort}/setup`)).text();
+          const cCsrf = /const SETUP_CSRF_TOKEN = "([^"]+)"/.exec(cHtml)?.[1];
+          const cSetup = await fetch(`http://127.0.0.1:${cPort}/api/setup`, {
+            headers: { "X-AGY-Setup-Token": cCsrf },
+          }).then((r) => r.json());
+          assert.ok(cSetup.backupFiles.some((b) => b.name.startsWith("peers.json.corrupt-")));
+          assert.ok(cSetup.securityWarnings.some((w) => w.code === "MIGRATION_BACKUP_PRESENT"));
+        } finally {
+          await cClient.closeStdinAndWaitExit(2000).catch(() => cClient.close());
+          fs.rmSync(cDir, { recursive: true, force: true });
+        }
+      }
+      pass("peers.json 損毀（無效 JSON / 非物件）自動備份並重建，不 crash");
+
+      // 50. 重複 Inbound Token 封鎖選項（預設關閉 false；啟用 true 後執行期回 401、寫入端回 409）
+      const dDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-a2a-duptok-"));
+      const dCfg = path.join(dDir, "peers.json");
+      const dInbox = path.join(dDir, "inbox.json");
+      const dPort = await findFreePort();
+      const SHARED_DUP = "agy_a2a_shared_dup_runtime_test_1234567890";
+      const UNIQUE_A = "agy_a2a_unique_peer_a_token_1234567890";
+      fs.writeFileSync(
+        dCfg,
+        JSON.stringify({
+          schemaVersion: 2,
+          inbound: { host: "127.0.0.1", port: dPort, allowedCidrs: ["10.0.0.0/8"] },
+          autoReply: { enabled: false },
+          peers: {
+            dupA: { url: "http://192.168.1.10:9900", inboundToken: SHARED_DUP, inboundTokenEnv: "DUP_ENV_A" },
+            dupB: { url: "http://192.168.1.11:9900", inboundToken: SHARED_DUP, inboundTokenEnv: "DUP_ENV_B" },
+            uniqA: { url: "http://192.168.1.12:9900", inboundToken: UNIQUE_A, inboundTokenEnv: "UNIQ_ENV_A" },
+          },
+        })
+      );
+      const dClient = createMcpClient(dCfg, dInbox, dPort);
+      try {
+        await waitForHealth(dPort);
+        const dHtml = await (await fetch(`http://127.0.0.1:${dPort}/setup`)).text();
+        assert.ok(dHtml.includes('id="rejectDuplicateTokens"'), "/setup 應提供 rejectDuplicateTokens 開關");
+        const dCsrf = /const SETUP_CSRF_TOKEN = "([^"]+)"/.exec(dHtml)?.[1];
+
+        // 預設關閉：rejectDuplicateTokens === false，重複 Token 允許通過且僅發出警示
+        const dDefaultSetup = await fetch(`http://127.0.0.1:${dPort}/api/setup`, {
+          headers: { "X-AGY-Setup-Token": dCsrf },
+        }).then((r) => r.json());
+        assert.equal(dDefaultSetup.inbound.rejectDuplicateTokens, false, "rejectDuplicateTokens 預設必須為關閉");
+        assert.ok(dDefaultSetup.securityWarnings.some((w) => w.code === "DUPLICATE_INBOUND_TOKEN"));
+
+        const dupAllowedByDefault = await fetch(`http://127.0.0.1:${dPort}/a2a/v1`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${SHARED_DUP}` },
+          body: JSON.stringify({ jsonrpc: "2.0", id: "dup-default", method: "GetTask", params: { id: "x" } }),
+        });
+        assert.equal(dupAllowedByDefault.status, 200, "預設關閉時重複 Inbound Token 應維持相容放行");
+
+        const writeDupWhenOff = await fetch(`http://127.0.0.1:${dPort}/api/peers`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-AGY-Setup-Token": dCsrf },
+          body: JSON.stringify({ name: "dupOffOk", url: "http://192.168.1.15:9900", inboundToken: UNIQUE_A }),
+        });
+        assert.equal(writeDupWhenOff.status, 200, "預設關閉時寫入重複 inboundToken 應允許");
+        await fetch(`http://127.0.0.1:${dPort}/api/peers/dupOffOk`, {
+          method: "DELETE",
+          headers: { "X-AGY-Setup-Token": dCsrf },
+        });
+
+        // 啟用封鎖：POST /api/setup { rejectDuplicateTokens: true }
+        const enabledSetup = await fetch(`http://127.0.0.1:${dPort}/api/setup`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-AGY-Setup-Token": dCsrf },
+          body: JSON.stringify({ rejectDuplicateTokens: true }),
+        }).then((r) => r.json());
+        assert.equal(enabledSetup.inbound.rejectDuplicateTokens, true);
+        assert.ok(
+          enabledSetup.securityWarnings.some((w) => w.code === "DUPLICATE_INBOUND_TOKEN" && w.params?.enforced === true)
+        );
+
+        const dupRuntime = await fetch(`http://127.0.0.1:${dPort}/a2a/v1`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${SHARED_DUP}` },
+          body: JSON.stringify({ jsonrpc: "2.0", id: "dup-1", method: "GetTask", params: { id: "x" } }),
+        });
+        assert.equal(dupRuntime.status, 401, "啟用後重複 Inbound Token 於執行期必須直接回 401");
+
+        const uniqRuntime = await fetch(`http://127.0.0.1:${dPort}/a2a/v1`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${UNIQUE_A}` },
+          body: JSON.stringify({ jsonrpc: "2.0", id: "uniq-1", method: "GetTask", params: { id: "x" } }),
+        });
+        assert.equal(uniqRuntime.status, 200, "獨立 Inbound Token 應正常通過");
+
+        const addDupTok = await fetch(`http://127.0.0.1:${dPort}/api/peers`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-AGY-Setup-Token": dCsrf },
+          body: JSON.stringify({ name: "dupNew", url: "http://192.168.1.13:9900", inboundToken: UNIQUE_A }),
+        });
+        assert.equal(addDupTok.status, 409, "啟用後新增 Peer 使用重複 inboundToken 必須回 409");
+
+        const updDupTok = await fetch(`http://127.0.0.1:${dPort}/api/peers`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-AGY-Setup-Token": dCsrf },
+          body: JSON.stringify({ name: "dupB", url: "http://192.168.1.11:9900", inboundToken: UNIQUE_A }),
+        });
+        assert.equal(updDupTok.status, 409, "啟用後更新 Peer 為重複 inboundToken 必須回 409");
+
+        const addDupEnv = await fetch(`http://127.0.0.1:${dPort}/api/peers`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-AGY-Setup-Token": dCsrf },
+          body: JSON.stringify({
+            name: "dupEnvNew",
+            url: "http://192.168.1.14:9900",
+            inboundToken: "agy_a2a_brand_new_token_0987654321",
+            inboundTokenEnv: "UNIQ_ENV_A",
+          }),
+        });
+        assert.equal(addDupEnv.status, 409, "啟用後新增 Peer 使用重複 inboundTokenEnv 必須回 409");
+
+        const persistedDupCfg = JSON.parse(fs.readFileSync(dCfg, "utf8"));
+        assert.equal(persistedDupCfg.inbound.rejectDuplicateTokens, true);
+        assert.equal(persistedDupCfg.peers.dupNew, undefined);
+        assert.equal(persistedDupCfg.peers.dupEnvNew, undefined);
+        assert.equal(persistedDupCfg.peers.dupB.inboundToken, SHARED_DUP);
+      } finally {
+        await dClient.closeStdinAndWaitExit(2000).catch(() => dClient.close());
+        fs.rmSync(dDir, { recursive: true, force: true });
+      }
+      pass("重複 Inbound Token 封鎖選項（預設關閉；啟用後執行期 401、寫入端 409）");
     } finally {
       await r3Client.closeStdinAndWaitExit(2000).catch(() => r3Client.close());
       fs.rmSync(r3Dir, { recursive: true, force: true });

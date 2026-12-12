@@ -5,7 +5,7 @@ description: AGY A2A 多代理雙向通訊：透過標準 A2A v1.0 協定與 Ope
 
 # AGY A2A 多代理操作指南
 
-本外掛提供 **AGY A2A** 雙向 MCP Server（v1.7.1）：
+本外掛提供 **AGY A2A** 雙向 MCP Server（v1.7.2）：
 - **Outbound（Antigravity → 其他代理）**：支援多個 Peer（如 `openclaw`、`hermes`），可指定 `peer` 名稱探索 Agent Card 與派發任務。
 - **Inbound（其他代理 → Antigravity）**：內建 HTTP Server（預設 `0.0.0.0:9999`），每個 Peer 使用獨立的 Inbound / Outbound Token 與來源 IP 白名單，並記錄 `fromPeer` 來源名稱。
 - **輔助側邊欄即時看板（MCP App）**：透過 `a2a_dashboard` 或側邊欄開啟互動式看板，即時檢視連線狀態、雙向時間軸與快速發訊。

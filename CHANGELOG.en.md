@@ -8,6 +8,18 @@
 
 ---
 
+## [v1.7.2] - 2026-12-12
+
+### Security & Reliability
+- **Automatic backup & rebuild on corrupt `peers.json` / `inbox.json`**: When the config (or inbox) contains invalid JSON or a non-object root (e.g., an array), it is atomically backed up to `.corrupt-<timestamp>-<rand>` (`0o600`) and rebuilt with a valid default `schemaVersion: 2` file instead of crashing. ACP child mode falls back to in-memory defaults without writing to disk.
+- **Optional duplicate Inbound Token blocking (`inbound.rejectDuplicateTokens`, default `false`)**: When enabled (via `/setup` Section 2, `peers.json`, or `AGY_A2A_REJECT_DUPLICATE_TOKENS=1`), runtime requests matching more than one peer return HTTP `401` (with a redacted warning) and `POST /api/peers` rejects duplicate resolved tokens, inline tokens, or `inboundTokenEnv` names with HTTP `409`. Token generation/rotation always uses `generateUniqueInboundToken()`.
+- **Updated bilingual warnings**: Updated `DUPLICATE_INBOUND_TOKEN` warning text (distinguishing enforced vs. advisory mode) and added bilingual `errDuplicateInboundToken`.
+
+### Tests
+- Expanded automated test suite to **50 tests** (Tests 49–50 verify corrupt `peers.json` backup/rebuild and duplicate Inbound Token runtime `401` / write-path `409`).
+
+---
+
 ## [v1.7.1] - 2026-12-12
 
 ### Security
