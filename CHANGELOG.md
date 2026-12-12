@@ -8,6 +8,14 @@
 
 ---
 
+## [v1.10.1] - 2026-12-13
+
+### 修復與文件對齊（Fixes & Documentation）
+- **修復看板「快速發訊」未顯示對端回覆內容回歸**：v1.10.0（M10）移除 `handleSendMessage()` 預設回傳的原始 `text` 欄位後，連帶使看板專用工具 `a2a_app_send`（`visibility: ["app"]`）只顯示「（已完成）」。已抽離 `sendMessageInternal()`，維持 `a2a_send_message` 對模型不回傳原始 `text` 的 M10 防護，同時讓 `a2a_app_send` 正確將 `replyText` 填入 `safeSend.text` 與摘要文字；並於 Test 5 補上 `a2a_app_send` 成功路徑回歸測試（測試套件維持 **73/73** 通過）。
+- **對齊 `/setup` 鎖定頁與中英文說明文件**：修正 `server/setup_ui.mjs`、`README.md`、`README.en.md`、`docs/INSTALL.md`、`docs/INSTALL.en.md` 中關於「從側邊欄看板點『設定頁』可免金鑰解鎖」的過時提示，統一對齊 v1.9.0（N1 / N9）實際行為（無論直接開啟或從看板進入皆需使用 `peers.json.setup-key` 或 32 字元以上的 `AGY_A2A_SETUP_KEY` 解鎖），並於 README 補上 `AGY_A2A_SETUP_KEY` 環境變數說明。
+
+---
+
 ## [v1.10.0] - 2026-12-13
 
 > [!IMPORTANT]

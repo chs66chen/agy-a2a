@@ -56,7 +56,7 @@ const IS_DAEMON = process.argv.includes("--daemon");
 // ACP 子程序模式：由常駐 agy acp 載入時不啟動 Inbound、不執行遷移，且不提供任何 MCP 工具
 const IS_ACP_CHILD =
   process.env.OPENCLAW_A2A_INBOUND_DISABLED === "1" || process.env.AGY_A2A_ACP_CHILD === "1";
-const PLUGIN_VERSION = "1.10.0";
+const PLUGIN_VERSION = "1.10.1";
 
 // 設定檔與收件匣檔案路徑（可由環境變數覆寫，方便測試與多環境部署）
 const CONFIG_PATH = process.env.OPENCLAW_A2A_CONFIG
@@ -3178,7 +3178,7 @@ async function handleDiscover(args) {
   );
 }
 
-async function handleSendMessage(args) {
+async function sendMessageInternal(args) {
   if (!args || typeof args.text !== "string" || args.text.trim().length === 0) {
     throw new Error("參數 text 為必填，且不可為空字串。");
   }
@@ -3244,7 +3244,7 @@ async function handleSendMessage(args) {
     });
 
     const loc = resolveLocale(loadConfig().locale);
-    return {
+    const result = {
       peer: target.peerName,
       endpoint: res.endpoint,
       protocol: res.protocolUsed,
@@ -3256,6 +3256,7 @@ async function handleSendMessage(args) {
       state: parsed.state,
       ...peerReplyFields(parsed, target.peerName, loc),
     };
+    return { result, replyText: parsed.text || "" };
   } catch (err) {
     const safeErr = sanitizeError(err, target.token);
     await recordOutboundEntry({
@@ -3272,6 +3273,11 @@ async function handleSendMessage(args) {
     });
     throw new Error(safeErr);
   }
+}
+
+async function handleSendMessage(args) {
+  const { result } = await sendMessageInternal(args);
+  return result;
 }
 
 async function handleGetTask(args) {
@@ -3837,17 +3843,18 @@ async function handleAppPingPeer(args = {}) {
 
 async function handleAppSend(args = {}) {
   try {
-    const sendResult = await handleSendMessage(args);
+    // 看板專用工具（visibility: ["app"]）直接回傳純文字回覆給使用者介面顯示，不改變對模型可見的 a2a_send_message 輸出
+    const { result: sendResult, replyText } = await sendMessageInternal(args);
     const snapshot = buildDashboardSnapshot();
     const safeSend = {
       peer: sendResult.peer,
       taskId: sendResult.taskId,
       contextId: sendResult.contextId,
       state: sendResult.state,
-      text: sendResult.text,
+      text: replyText,
     };
     return makeAppResult(
-      tServer(snapshot.resolvedLocale, "appSentOk", { peer: sendResult.peer, text: sendResult.text }),
+      tServer(snapshot.resolvedLocale, "appSentOk", { peer: sendResult.peer, text: replyText }),
       { sendResult: safeSend, snapshot }
     );
   } catch (err) {

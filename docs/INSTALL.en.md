@@ -2,7 +2,7 @@
 
 **Language / 語言**: [繁體中文](INSTALL.md) | English | [Back to README](../README.en.md)
 
-This guide covers installing, upgrading, configuring, verifying, and connecting **AGY A2A** (Bidirectional Multi-Agent A2A Plugin for Antigravity, v1.8.0) on **Windows**, **macOS**, and **Linux**.
+This guide covers installing, upgrading, configuring, verifying, and connecting **AGY A2A** (Bidirectional Multi-Agent A2A Plugin for Antigravity, v1.10.1) on **Windows**, **macOS**, and **Linux**.
 
 > [!CAUTION]
 > **CRITICAL WARNING: MUST BE USED ONLY INSIDE A TRUSTED PRIVATE LAN OR ENCRYPTED VPN!**
@@ -144,7 +144,7 @@ Open the console in your local browser:
 http://127.0.0.1:9999/setup
 ```
 
-The console accepts loopback connections only (`127.0.0.1` / `::1`). It also enforces strict `Host` and `Origin` validation plus a per-launch CSRF token.
+For security (v1.9.0+), the console accepts direct loopback connections only (`127.0.0.1` / `::1`) and enforces strict `Host` and `Origin` validation plus a per-launch CSRF token. Both direct browser visits and links opened from the sidebar dashboard require unlocking on first visit with the access key from `peers.json.setup-key` (or an `AGY_A2A_SETUP_KEY` env var of 32+ chars).
 
 What you can do there (changes are saved to `peers.json` immediately; most take effect without a restart):
 

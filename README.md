@@ -1,4 +1,4 @@
-# AGY A2A — Antigravity 雙向多代理外掛（v1.8.0）
+# AGY A2A — Antigravity 雙向多代理外掛（v1.10.1）
 
 **語言 / Language**: 繁體中文 | [English](README.en.md) | [版本紀錄](CHANGELOG.md)
 
@@ -117,6 +117,7 @@ v1.5.0 起設定檔升級為 **schema v2**：取消全域共用 Token，改為�
 - **本機 Web 管理控制台**：
   - 網址：`http://127.0.0.1:9999/setup`（開啟 `http://127.0.0.1:9999` 會自動導向）
   - 僅允許本機 loopback（`127.0.0.1` / `::1`）存取；外部 IP 存取會直接回傳 `403 Forbidden`。
+  - 無論直接於瀏覽器開啟或從側邊欄看板點「設定頁」，皆需輸入本機金鑰檔 `peers.json.setup-key` 中的存取金鑰（或設定 32 字元以上的 `AGY_A2A_SETUP_KEY` 環境變數）解鎖；解鎖後以 `HttpOnly; SameSite=Strict` Session Cookie 維持本次啟動期間的登入狀態。
 
 ---
 
@@ -184,7 +185,7 @@ v1.5.0 起設定檔升級為 **schema v2**：取消全域共用 Token，改為�
 
 | 端點 | 存取權限 | 說明 |
 | :--- | :--- | :--- |
-| `GET /setup`（`/` 自動導向） | 僅限本機 loopback + Host / Origin / CSRF 驗證 | 本機 Web 管理控制台 |
+| `GET /setup`（`/` 自動導向） | 僅限本機 loopback + 本機金鑰（`peers.json.setup-key`）+ Host / Origin / CSRF 驗證 | 本機 Web 管理控制台 |
 | `POST /a2a/v1`（相容 `/a2a`） | 白名單 + Peer Inbound Token | A2A JSON-RPC 2.0 端點 |
 | `GET /.well-known/agent-card.json`（相容 `/.well-known/agent.json`） | 白名單內可讀 | 標準 Agent Card 探索端點 |
 | `GET /health` | 白名單內可讀（遠端僅回傳最小資訊） | 健康檢查端點 |
@@ -205,6 +206,7 @@ v1.5.0 起設定檔升級為 **schema v2**：取消全域共用 Token，改為�
 | `AGY_A2A_AUTH_RATE_LIMIT` | 覆寫每個來源 IP 每分鐘認證失敗上限（預設 20） |
 | `AGY_A2A_MAX_CONNECTIONS` | 覆寫 HTTP 最大連線數（預設 64） |
 | `AGY_A2A_ACP_CONCURRENCY` | 覆寫 ACP 全域並行數（設定檔 `autoReply.maxConcurrency` 優先） |
+| `AGY_A2A_SETUP_KEY` | 自訂 `/setup` 管理控制台存取金鑰（至少 32 字元；未設定或不足時改用隨機金鑰並寫入 `peers.json.setup-key`） |
 
 ---
 

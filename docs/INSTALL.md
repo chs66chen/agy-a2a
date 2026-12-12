@@ -2,7 +2,7 @@
 
 **語言 / Language**: 繁體中文 | [English](INSTALL.en.md) | [返回 README](../README.md)
 
-本文件說明如何在 **Windows**、**macOS** 與 **Linux** 上安裝、升級、設定、驗證並串接 **AGY A2A**（Antigravity 雙向多代理外掛 v1.8.0）。
+本文件說明如何在 **Windows**、**macOS** 與 **Linux** 上安裝、升級、設定、驗證並串接 **AGY A2A**（Antigravity 雙向多代理外掛 v1.10.1）。
 
 > [!CAUTION]
 > **嚴重警告：本外掛「一定只能在受信任內網或加密 VPN 環境內使用」！**
@@ -132,7 +132,7 @@ node server/migrate.mjs --config ./peers.json --inbox ./inbox.json --json
 http://127.0.0.1:9999/setup
 ```
 
-基於安全考量，此頁面只接受本機 loopback（`127.0.0.1` / `::1`）連線，並強制驗證 `Host`、`Origin` 與每次啟動隨機產生的 CSRF Token。
+基於安全考量（v1.9.0+），此頁面只接受本機 loopback（`127.0.0.1` / `::1`）直連，並強制驗證 `Host`、`Origin` 與每次啟動隨機產生的 CSRF Token；無論直接連線或從側邊欄看板點「設定頁」，首次進入皆需貼上本機金鑰檔 `peers.json.setup-key` 中的存取金鑰（或設定 32 字元以上的 `AGY_A2A_SETUP_KEY` 環境變數）解鎖。
 
 控制台功能（修改後立即寫入 `peers.json`，多數項目免重啟）：
 

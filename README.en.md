@@ -1,4 +1,4 @@
-# AGY A2A — Bidirectional Multi-Agent A2A Plugin for Antigravity (v1.8.0)
+# AGY A2A — Bidirectional Multi-Agent A2A Plugin for Antigravity (v1.10.1)
 
 **Language / 語言**: [繁體中文](README.md) | English | [Changelog](CHANGELOG.en.md)
 
@@ -117,6 +117,7 @@ See [docs/INSTALL.en.md, Section 3](docs/INSTALL.en.md#3-upgrading-from-older-ve
 - **Local Web Setup Console**:
   - URL: `http://127.0.0.1:9999/setup` (`http://127.0.0.1:9999` redirects here automatically)
   - Restricted to loopback (`127.0.0.1` / `::1`) only; non-local requests receive `403 Forbidden`.
+  - Both direct browser visits and links opened from the sidebar dashboard require unlocking with the access key from `peers.json.setup-key` (or an `AGY_A2A_SETUP_KEY` env var of 32+ chars); once unlocked, an `HttpOnly; SameSite=Strict` session cookie keeps you signed in for the current launch.
 
 ---
 
@@ -184,7 +185,7 @@ Default bind address: `0.0.0.0:9999` (configurable via `inbound.host` / `inbound
 
 | Endpoint | Access | Description |
 | :--- | :--- | :--- |
-| `GET /setup` (`/` redirects here) | Loopback only + Host / Origin / CSRF checks | Local Web Setup Console |
+| `GET /setup` (`/` redirects here) | Loopback only + local key (`peers.json.setup-key`) + Host / Origin / CSRF checks | Local Web Setup Console |
 | `POST /a2a/v1` (alias `/a2a`) | Allowlist + peer Inbound Token | A2A JSON-RPC 2.0 endpoint |
 | `GET /.well-known/agent-card.json` (alias `/.well-known/agent.json`) | Allowlisted sources | Standard Agent Card discovery endpoint |
 | `GET /health` | Allowlisted sources (minimal info for remote callers) | Health check endpoint |
@@ -205,6 +206,7 @@ Default bind address: `0.0.0.0:9999` (configurable via `inbound.host` / `inbound
 | `AGY_A2A_AUTH_RATE_LIMIT` | Overrides auth failures allowed per source IP per minute (default 20) |
 | `AGY_A2A_MAX_CONNECTIONS` | Overrides the maximum HTTP connections (default 64) |
 | `AGY_A2A_ACP_CONCURRENCY` | Overrides global ACP concurrency (`autoReply.maxConcurrency` takes precedence) |
+| `AGY_A2A_SETUP_KEY` | Custom `/setup` console access key (32+ chars; ignored if shorter, falling back to a random key written to `peers.json.setup-key`) |
 
 ---
 

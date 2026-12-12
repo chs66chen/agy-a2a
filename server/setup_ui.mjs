@@ -1,5 +1,5 @@
 /**
- * AGY A2A 本機 Web 管理控制台（HTML 產生器 v1.10.0）
+ * AGY A2A 本機 Web 管理控制台（HTML 產生器 v1.10.1）
  *
  * 僅供本機直連 loopback（127.0.0.1 / ::1，禁止反向代理存取），並驗證 Host / Origin / CSRF Token 與 CSP nonce：
  * 1. 本機 A2A Port 與所有可用網路位址（VPN / 區網）
@@ -42,8 +42,8 @@ export function renderSetupUnlockHtml(cspNonce = "", initialLang = "", keyFileNa
   <h1>${isEn ? "Antigravity A2A Console Locked" : "Antigravity A2A 管理控制台（已鎖定）"}</h1>
   <p>${
     isEn
-      ? `Enter the local access key from <code>${safeKeyFile}</code> (or open Settings from the AGY A2A sidebar dashboard) to unlock. This prevents unauthorized access via SSH/port forwarding.`
-      : `請輸入本機金鑰檔 <code>${safeKeyFile}</code> 中的存取金鑰（或直接從 AGY A2A 輔助側邊欄看板點「設定頁」開啟），以防止透過 SSH / 通訊埠轉發遠端讀取 Token。`
+      ? `Enter the local access key from <code>${safeKeyFile}</code> (or your <code>AGY_A2A_SETUP_KEY</code> env var, 32+ chars) to unlock. Both direct browser visits and links opened from the AGY A2A sidebar dashboard require this key to prevent unauthorized access via SSH/port forwarding.`
+      : `請輸入本機金鑰檔 <code>${safeKeyFile}</code> 中的存取金鑰（或自訂 32 字元以上的 <code>AGY_A2A_SETUP_KEY</code> 環境變數）以解鎖。無論直接開啟網頁或從 AGY A2A 側邊欄看板點「設定頁」，皆需驗證此金鑰，以防止透過 SSH / 通訊埠轉發遠端讀取 Token。`
   }</p>
   <form id="unlockForm">
     <input id="keyInput" type="password" autocomplete="off" placeholder="${isEn ? "Paste setup access key..." : "貼上存取金鑰..."}" required />
@@ -639,7 +639,7 @@ export function renderSetupHtml(csrfToken = "", cspNonce = "", initialLang = "")
     </table>
   </section>
 
-  <footer>AGY A2A v1.10.0 — <span data-i18n="footerLanOnly">僅限 VPN 或受信任內網環境使用</span></footer>
+  <footer>AGY A2A v1.10.1 — <span data-i18n="footerLanOnly">僅限 VPN 或受信任內網環境使用</span></footer>
 </div>
 
 <div id="toast" class="toast"></div>

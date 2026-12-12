@@ -366,7 +366,7 @@ async function main() {
       clientInfo: { name: "test-client", version: "0.0.1" },
     });
     assert.equal(initResp.result.serverInfo.name, "antigravity-a2a");
-    assert.equal(initResp.result.serverInfo.version, "1.10.0");
+    assert.equal(initResp.result.serverInfo.version, "1.10.1");
     assert.ok(initResp.result.capabilities.resources, "initialize 必須宣告 resources capability");
     assert.deepEqual((await client.send("ping", {})).result, {});
     pass("initialize 與 ping");
@@ -424,6 +424,22 @@ async function main() {
     assert.equal(sendRes.json.raw, undefined, "M10 預設不得回傳 raw");
     assert.ok(sendRes.json.untrustedText.includes("已收到：你好 OpenClaw"), "M10 以 untrustedText 提供包裹後內容");
     assert.equal(mockOpenClaw.receivedAuthHeaders[0].auth, `Bearer ${INITIAL_TOKEN}`);
+
+    // 驗證看板專用 a2a_app_send 成功時回傳對端回覆文字（不受 M10 移除模型原始 text 影響）
+    const appSendOkResp = await client.send("tools/call", {
+      name: "a2a_app_send",
+      arguments: { peer: "openclaw", text: "看板成功回覆測試" },
+    });
+    assert.equal(Boolean(appSendOkResp.result?.isError), false, "a2a_app_send 成功不應標記 isError");
+    assert.equal(
+      appSendOkResp.result?.structuredContent?.sendResult?.text,
+      "已收到：看板成功回覆測試",
+      "a2a_app_send 必須回傳實際回覆文字供看板顯示"
+    );
+    assert.ok(
+      String(appSendOkResp.result?.content?.[0]?.text || "").includes("已收到：看板成功回覆測試"),
+      "a2a_app_send 文字摘要應包含實際回覆內容"
+    );
     pass("a2a_send_message（Outbound v1.0 + Peer Outbound Token）");
 
     // 6. a2a_get_task 與 a2a_cancel_task（Outbound）
@@ -906,7 +922,7 @@ rl.on("line", (line) => {
       const dashCallResp = await acpClient.send("tools/call", { name: "a2a_dashboard", arguments: {} });
       const dashSc = dashCallResp.result.structuredContent;
       assert.ok(dashSc, "a2a_dashboard 必須回傳 structuredContent");
-      assert.equal(dashSc.version, "1.10.0");
+      assert.equal(dashSc.version, "1.10.1");
       assert.ok(Array.isArray(dashSc.messages) && dashSc.messages.length >= 2);
       assert.equal(JSON.stringify(dashSc).includes(ACP_TOKEN), false, "看板快照絕不可包含 Token 明文");
 

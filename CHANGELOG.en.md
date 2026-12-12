@@ -8,6 +8,14 @@
 
 ---
 
+## [v1.10.1] - 2026-12-13
+
+### Fixes & Documentation
+- **Restored quick-send reply display in the MCP App dashboard**: After v1.10.0 (M10) removed the raw `text` field from `handleSendMessage()`, the app-only `a2a_app_send` tool (`visibility: ["app"]`) showed only `(Completed)` in the UI. Extracted `sendMessageInternal()` so `a2a_send_message` keeps its M10 protection (no raw `text` exposed to the model) while `a2a_app_send` populates `safeSend.text` and the summary string with the peer reply. Added a regression assertion in Test 5 (**73/73** passing).
+- **Aligned `/setup` unlock screen and bilingual docs**: Updated `server/setup_ui.mjs`, `README.md`, `README.en.md`, `docs/INSTALL.md`, and `docs/INSTALL.en.md` to remove outdated notes claiming the sidebar dashboard link bypasses the setup key, matching the v1.9.0 (N1 / N9) behavior (both direct browser visits and dashboard links require `peers.json.setup-key` or a 32+ char `AGY_A2A_SETUP_KEY`), and documented `AGY_A2A_SETUP_KEY`.
+
+---
+
 ## [v1.10.0] - 2026-12-13
 
 > [!IMPORTANT]
