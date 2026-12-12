@@ -1,0 +1,16 @@
+# Local runtime state & secrets (never commit)
+peers.json
+inbox.json
+*.local.json
+
+# Environment files
+.env
+.env.*
+
+# Dependencies
+app/node_modules/
+
+# Logs & OS artifacts
+*.log
+.DS_Store
+Thumbs.db

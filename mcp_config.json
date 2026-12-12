@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "agy-a2a": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/server/a2a_mcp_server.mjs"
+      ]
+    }
+  }
+}

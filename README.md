@@ -1,0 +1,189 @@
+# AGY A2A — Antigravity 雙向多代理外掛（v1.4.0）
+
+**AGY A2A** 是一個零執行期依賴（Zero-dependency Node.js）的 Antigravity 外掛，透過標準 **Agent-to-Agent (A2A v1.0)** JSON-RPC 2.0 協定（並於遠端回傳 `-32601` 時自動相容 **v0.3 legacy** 方法），實現 **Antigravity 與 OpenClaw、Hermes 等多個代理的雙向通訊**。
+
+外掛內建 **輔助側邊欄即時看板（MCP App）**、**Inbound HTTP Server（Port `9999`）**、**`agy acp` 常駐自動即時回覆** 與 **本機 Web 管理控制台（`/setup`）**。
+
+> [!WARNING]
+> **網路安全建議：請在 VPN 或區域內網環境內使用**
+>
+> 本外掛的 Inbound A2A Server 預設採用明文 **HTTP** 監聽 `0.0.0.0:9999`，雖然所有 A2A RPC 端點皆受 Bearer Token（`timingSafeEqual`）保護，但**強烈建議僅在以下受信任的網路環境內使用**：
+> - **VPN 環境**：例如 Tailscale、WireGuard、ZeroTier 等點對點加密私人網路
+> - **區域內網（LAN）**：家庭或辦公室受信任的私有網段，並搭配防火牆限制來源 IP / 網段
+>
+> **請勿直接將 Port `9999` 透過路由器轉發或防火牆放行暴露於公開網際網路。** 若確實有跨網需求，請優先使用 VPN，或於前置反向代理自行啟用 HTTPS / TLS 終止。
+
+---
+
+## 核心特色
+
+- **標準雙向 A2A v1.0 協定**：
+  - **Outbound（Antigravity → 其他代理）**：支援多 Peer 管理（如 `openclaw`、`hermes` 及自訂代理），支援探索 Agent Card、派發任務（`SendMessage`）、查詢（`GetTask`）與取消（`CancelTask`），並自動相容 v0.3 legacy（`message/send`、`tasks/get`、`tasks/cancel`）。
+  - **Inbound（其他代理 → Antigravity）**：內建 HTTP Server（預設 `0.0.0.0:9999`），同時支援共用 Token 與各 Peer 獨立專屬 Token，並自動識別並記錄來源名稱（`fromPeer`）。
+- **輔助側邊欄即時看板（MCP App）**：可掛載於右側輔助側邊欄與左側主側邊欄，即時檢視本機節點與 ACP 狀態、檢測各 Peer 延遲、瀏覽雙向溝通時間軸（📥 傳入 / 📤 送出）、內嵌快速回覆與主動發訊。
+- **`agy acp` 常駐自動即時回覆（預設啟用）**：透過常駐複用 `agy acp` stdio 子程序處理傳入訊息（免每次冷啟動），支援依 `contextId` 自動延續多輪對話。
+- **本機 Web 管理控制台（`/setup`）**：嚴格限制僅供本機 loopback（`127.0.0.1` / `::1`）存取，免編輯 JSON 即可可視化管理所有 Peer、產生 256-bit Token、一鍵測試連線、調整 Port 與 ACP 參數，並即時複製對端設定範本。
+- **零殘留生命週期**：綁定 Antigravity MCP 生命週期，開啟時自動啟動 Port `9999`，關閉時自動終止 `agy acp` 子程序並釋放 Port。
+
+---
+
+## 專案目錄結構
+
+```text
+agy-a2a/
+├── plugin.json               # Antigravity 外掛描述檔
+├── mcp_config.json           # MCP Server 啟動設定
+├── peers.example.json        # 設定檔範例（不含真實連線與 Token）
+├── README.md                 # 專案說明文件（本檔）
+├── LICENSE                   # MIT 授權條款
+├── docs/
+│   └── INSTALL.md            # 詳細安裝、VPN/內網防火牆與對端串接教學
+├── rules/
+│   └── AGENTS.md             # Antigravity 使用規範與 Token 安全原則
+├── skills/
+│   └── agy-a2a/
+│       └── SKILL.md          # Agent 操作指南技能檔
+├── server/
+│   ├── a2a_mcp_server.mjs    # 零依賴雙向 MCP + Inbound HTTP Server 主程式
+│   ├── acp_client.mjs        # 常駐 agy acp stdio Client
+│   ├── setup_ui.mjs          # 本機 Web 管理控制台 HTML 產生器
+│   ├── dashboard.html        # 打包後的自包含 MCP App 看板頁面
+│   └── test_a2a_mcp.mjs      # 20 項端到端自動化測試套件
+└── app/                      # MCP App 看板前端原始碼與打包工具
+    ├── package.json
+    ├── build.mjs
+    └── src/
+        ├── dashboard.css
+        └── dashboard.js
+```
+
+> [!NOTE]
+> `peers.json`（Peer 連線與 Token 設定）與 `inbox.json`（收件匣與 `contextId → sessionId` 映射）為本機執行期自動生成的檔案，已列入 `.gitignore`，**不會**納入版控。
+
+---
+
+## 快速開始
+
+完整圖文與各平台步驟請見 **[詳細安裝說明（docs/INSTALL.md）](docs/INSTALL.md)**。
+
+1. **複製外掛至 Antigravity 外掛目錄**：
+   - Windows PowerShell：
+     ```powershell
+     git clone https://github.com/chs66chen/agy-a2a.git "$env:USERPROFILE\.gemini\config\plugins\agy-a2a"
+     ```
+   - macOS / Linux：
+     ```bash
+     git clone https://github.com/chs66chen/agy-a2a.git ~/.gemini/config/plugins/agy-a2a
+     ```
+2. **重新啟動 Antigravity**：外掛會自動載入、啟動本機 Port `9999`，並在尚未設定 Token 時自動產生 256-bit 安全 Token 寫入 `peers.json`。
+3. **開啟本機 Web 管理控制台進行設定**：
+   - 在瀏覽器開啟 `http://127.0.0.1:9999/setup`
+   - 新增或編輯你的 VPN / 內網 Peer 連線（如 OpenClaw、Hermes），並設定防火牆放行規則（詳見 [docs/INSTALL.md](docs/INSTALL.md)）。
+
+---
+
+## 輔助側邊欄即時看板與管理控制台
+
+- **輔助側邊欄「A2A 看板」**：
+  - 點右側輔助側邊欄右上角 **`+`** 選擇 **「A2A 看板」**
+  - 或點左側側邊欄 **「AGY A2A」**
+  - 或在對話中直接說「打開 A2A 看板」（呼叫 `a2a_dashboard`）
+- **本機 Web 管理控制台**：
+  - 網址：`http://127.0.0.1:9999/setup`（開啟 `http://127.0.0.1:9999` 會自動導向）
+  - 僅允許本機 loopback（`127.0.0.1` / `::1`）存取；外部 IP 存取會直接回傳 `403 Forbidden`。
+
+---
+
+## MCP 工具列表
+
+### 對話可用工具（12 個）
+
+| 工具名稱 | 類型 | 說明 |
+| :--- | :--- | :--- |
+| `a2a_list_peers` | 設定 | 列出所有已設定 Peers、Token 來源與本機設定頁網址（不含 Token 明文） |
+| `a2a_discover` | Outbound | 探索指定 Peer 的 Agent Card |
+| `a2a_send_message` | Outbound | 傳送任務給指定 Peer（`SendMessage`，`-32601` 自動 fallback `message/send`） |
+| `a2a_get_task` | Outbound | 查詢遠端任務狀態（`GetTask`，fallback `tasks/get`） |
+| `a2a_cancel_task` | Outbound | 取消遠端任務（`CancelTask`，fallback `tasks/cancel`） |
+| `a2a_configure_peer` | 設定 | 新增/更新 Peer（支援獨立專屬 Token）與本機 Inbound/ACP 參數 |
+| `a2a_generate_token` | 設定 | 重新產生全域共用 Token（不會清空擁有獨立 `tokenEnv` 的 Peer） |
+| `a2a_server_status` | Inbound | 查詢本機 Port `9999`、`acpRunning`、`rpcUrl`、`setupUrl` 與待處理任務數 |
+| `a2a_inbox_list` | Inbound | 列出收件匣任務與 `fromPeer` 來源 |
+| `a2a_inbox_wait` | Inbound | 長輪詢等待新傳入任務 |
+| `a2a_inbox_reply` | Inbound | 人工回覆指定 `task_id` |
+| `a2a_dashboard` | 看板 | 開啟 AGY A2A 輔助側邊欄即時看板 |
+
+> 另有 4 個僅供看板前端（MCP App）內部呼叫的工具：`a2a_app_state`、`a2a_app_ping_peer`、`a2a_app_send`、`a2a_app_reply`（`visibility: ["app"]`）。
+
+---
+
+## `agy acp` 自動即時回覆與安全防護
+
+收到來自對端代理的 A2A 訊息後，外掛預設透過常駐 `agy acp` 子程序即時回覆：
+
+| 項目 | 預設值 | 說明 |
+| :--- | :--- | :--- |
+| `engine` | `"acp"` | 常駐複用子程序，免每次冷啟動 |
+| `effort` | `"low"` | 思考強度（可調為 `low` / `medium` / `high` / `xhigh`） |
+| `mode` | `"auto"` | 執行模式 |
+| `sandbox` | `true` | 啟用 `--sandbox` 安全沙盒 |
+| `blockingWaitMs` | `60000` | 同步等待回覆上限（毫秒） |
+| `timeoutSec` | `120` | 單輪 ACP 逾時（秒） |
+| `continueContext` | `true` | 依 `contextId` 映射並延續多輪 ACP `sessionId` |
+
+內建安全防護機制：
+- **VPN / 內網使用原則**：僅於受信任內網或 VPN 環境使用，避免直接暴露 HTTP Port `9999` 於公網。
+- **常數時間 Token 比對**：使用 `crypto.timingSafeEqual` 驗證 Bearer Token，降低時序攻擊風險。
+- **管理控制台存取限制**：`/setup` 與 `/api/*` 嚴格限定 `127.0.0.1` / `::1` loopback 存取。
+- **防遞迴與權限隔離**：`agy acp` 子程序自動注入 `OPENCLAW_A2A_INBOUND_DISABLED=1`，並在無人值守自動回覆時預設拒絕/取消反向權限請求。
+- **絕不洩漏 Token 明文**：MCP 工具輸出、看板快照與錯誤訊息皆不回傳 Token 明文。
+
+---
+
+## HTTP 端點一覽
+
+預設監聽位址：`0.0.0.0:9999`（可由 `peers.json` 的 `inbound.host` / `inbound.port` 或環境變數調整）
+
+| 端點 | 存取權限 | 說明 |
+| :--- | :--- | :--- |
+| `GET /setup`（`/` 自動導向） | 僅限本機 loopback | 本機 Web 管理控制台 |
+| `POST /a2a/v1`（相容 `/a2a`） | 需 Bearer Token | A2A JSON-RPC 2.0 端點 |
+| `GET /.well-known/agent-card.json`（相容 `/.well-known/agent.json`） | VPN / 內網可讀 | 標準 Agent Card 探索端點 |
+| `GET /health` | VPN / 內網可讀 | 健康檢查端點 |
+
+### 支援的環境變數
+
+| 變數名稱 | 說明 |
+| :--- | :--- |
+| `A2A_ANTIGRAVITY_TOKEN` | 覆寫全域共用 Bearer Token（優先於 `peers.json`） |
+| `OPENCLAW_A2A_PORT` | 覆寫本機 Inbound 監聽 Port |
+| `OPENCLAW_A2A_CONFIG` | 覆寫 `peers.json` 檔案路徑 |
+| `OPENCLAW_A2A_INBOX` | 覆寫 `inbox.json` 檔案路徑 |
+| `OPENCLAW_A2A_AUTO_REPLY` | 設為 `0` 強制停用自動回覆；設為 `1` 強制啟用 |
+| `OPENCLAW_A2A_INBOUND_DISABLED` | 設為 `1` 停用啟動 Inbound Server（防遞迴用） |
+
+---
+
+## 測試與重新打包看板
+
+### 執行端到端測試（20 項）
+
+```bash
+node server/test_a2a_mcp.mjs
+```
+
+### 重新打包輔助側邊欄看板（僅在修改 `app/src/` 時需要）
+
+外掛已內建打包完成的 `server/dashboard.html`，一般使用者無需執行 `npm install`。若你有修改前端原始碼：
+
+```bash
+cd app
+npm install
+npm run build
+```
+
+---
+
+## 授權條款
+
+本專案採用 [MIT License](LICENSE) 授權。

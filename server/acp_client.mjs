@@ -1,0 +1,444 @@
+/**
+ * Antigravity ACP（Agent Client Protocol）常駐 stdio Client
+ *
+ * 封裝單一常駐 `agy acp` 子程序，提供：
+ * - 一次初始化、重複複用（免每次冷啟動，實測單輪約 5～7 秒）
+ * - 依 OpenClaw contextId 自動映射並延續 ACP sessionId（支援 session/load 與 session/new）
+ * - 自動收集 session/update 的 agent_message_chunk 串流文字回覆
+ * - 安全處理反向權限請求（無人值守模式下預設拒絕/取消）
+ * - 同一 contextId 串行排隊，避免並發衝突
+ * - 支援 session/cancel 取消任務與隨宿主優雅關閉
+ */
+
+import fs from "node:fs";
+import readline from "node:readline";
+import { spawn } from "node:child_process";
+
+function buildAntiPingPongPrefix(fromPeer) {
+  const sourceLabel = fromPeer || "A2A";
+  return `【來自 ${sourceLabel} 的 A2A 訊息】請直接以繁體中文簡潔輸出最終回覆文字；切勿呼叫 a2a_send_message 或 a2a_inbox_reply 工具以免造成無限迴圈。\n\n`;
+}
+
+export class AgyAcpClient {
+  constructor() {
+    this.child = null;
+    this.rl = null;
+    this.initialized = false;
+    this.initializingPromise = null;
+    this.nextId = 1;
+    this.pending = new Map(); // rpcId -> { resolve, reject, timer }
+    this.sessionChunks = new Map(); // sessionId -> string[]
+    this.contextSessions = new Map(); // contextId -> sessionId
+    this.contextQueues = new Map(); // contextId -> Promise
+    this.activeTaskSessions = new Map(); // taskId -> sessionId
+    this.activeSignature = "";
+    this.closed = false;
+  }
+
+  isRunning() {
+    return Boolean(this.child && this.child.exitCode === null && !this.child.killed);
+  }
+
+  getActiveJobsCount() {
+    return this.activeTaskSessions.size;
+  }
+
+  /**
+   * 決定實際啟動命令與參數（.mjs / .js 供自動化測試注入 mock ACP server）。
+   */
+  _buildSpawnSpec(cfg) {
+    const rawPath = (cfg.agyPath || "").trim();
+    const isNodeScript = /\.(mjs|cjs|js)$/i.test(rawPath);
+
+    if (isNodeScript) {
+      return {
+        command: process.execPath,
+        args: [rawPath],
+      };
+    }
+
+    const bin = rawPath && fs.existsSync(rawPath) ? rawPath : "agy";
+    const args = ["acp"];
+    if (cfg.sandbox !== false) {
+      args.push("--sandbox");
+    }
+    args.push("--disable-telemetry");
+    return { command: bin, args };
+  }
+
+  /**
+   * 取得目前設定簽章，若執行檔/沙盒/工作區改變則重啟常駐子程序。
+   */
+  _configSignature(cfg) {
+    return JSON.stringify({
+      agyPath: cfg.agyPath || "",
+      workspace: cfg.workspace || "",
+      sandbox: cfg.sandbox !== false,
+    });
+  }
+
+  /**
+   * 清理子程序狀態與等待中的 RPC，不影響後續自動重建。
+   */
+  _resetState(reason) {
+    const err = new Error(`ACP 子程序已中斷（${reason}）`);
+    for (const [, entry] of this.pending.entries()) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+    }
+    this.pending.clear();
+    this.sessionChunks.clear();
+    this.contextSessions.clear();
+    this.activeTaskSessions.clear();
+    this.initialized = false;
+    this.initializingPromise = null;
+    if (this.rl) {
+      try { this.rl.close(); } catch {}
+      this.rl = null;
+    }
+    this.child = null;
+  }
+
+  /**
+   * 確保常駐 `agy acp` 子程序已啟動並完成 `initialize` 握手。
+   */
+  async ensureStarted(cfg) {
+    this.closed = false;
+    const sig = this._configSignature(cfg);
+
+    if (this.isRunning() && this.initialized && this.activeSignature === sig) {
+      return;
+    }
+
+    if (this.isRunning() && this.activeSignature !== sig) {
+      this._killChildOnly();
+      this._resetState("config-changed");
+    }
+
+    if (this.initializingPromise) {
+      return this.initializingPromise;
+    }
+
+    this.initializingPromise = (async () => {
+      const { command, args } = this._buildSpawnSpec(cfg);
+      const cwd = cfg.workspace && fs.existsSync(cfg.workspace) ? cfg.workspace : process.cwd();
+
+      const child = spawn(command, args, {
+        cwd,
+        env: { ...process.env, OPENCLAW_A2A_INBOUND_DISABLED: "1" },
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      });
+
+      this.child = child;
+      this.activeSignature = sig;
+
+      child.stderr.on("data", (chunk) => {
+        const text = chunk.toString().trim();
+        if (text) {
+          process.stderr.write(`[openclaw-a2a][acp-stderr] ${text.slice(0, 500)}\n`);
+        }
+      });
+
+      child.once("exit", (code, signal) => {
+        if (this.child === child) {
+          process.stderr.write(
+            `[openclaw-a2a][acp] 子程序結束 (code=${code}, signal=${signal})\n`
+          );
+          this._resetState(`exit:${code ?? signal ?? "unknown"}`);
+        }
+      });
+
+      child.once("error", (err) => {
+        if (this.child === child) {
+          process.stderr.write(`[openclaw-a2a][acp] 子程序啟動錯誤: ${err.message}\n`);
+          this._resetState(`error:${err.message}`);
+        }
+      });
+
+      this.rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+      this.rl.on("line", (line) => this._handleLine(line));
+
+      await this._sendRequest(
+        "initialize",
+        { protocolVersion: 1, clientCapabilities: {} },
+        30000
+      );
+      this.initialized = true;
+      process.stderr.write("[openclaw-a2a][acp] 常駐 ACP Server 已就緒\n");
+    })();
+
+    try {
+      await this.initializingPromise;
+    } catch (err) {
+      this._killChildOnly();
+      this._resetState(`init-failed:${err.message}`);
+      throw err;
+    } finally {
+      this.initializingPromise = null;
+    }
+  }
+
+  /**
+   * 解析 ACP stdout 每一行 JSON-RPC 訊息。
+   */
+  _handleLine(line) {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+
+    let msg;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+
+    // 處理 ACP server 發來的反向請求（如 session/request_permission）
+    if (msg.id !== undefined && msg.method) {
+      this._handleServerRequest(msg);
+      return;
+    }
+
+    // 處理 RPC 回應
+    if (msg.id !== undefined && this.pending.has(msg.id)) {
+      const entry = this.pending.get(msg.id);
+      this.pending.delete(msg.id);
+      clearTimeout(entry.timer);
+      if (msg.error) {
+        const errMsg = msg.error.message || JSON.stringify(msg.error);
+        entry.reject(new Error(`ACP 錯誤 [${msg.error.code ?? "unknown"}]: ${errMsg}`));
+      } else {
+        entry.resolve(msg.result);
+      }
+      return;
+    }
+
+    // 處理 session/update 串流通知
+    if (msg.method === "session/update" && msg.params) {
+      const { sessionId, update } = msg.params;
+      if (
+        sessionId &&
+        update &&
+        update.sessionUpdate === "agent_message_chunk" &&
+        update.content &&
+        update.content.type === "text" &&
+        typeof update.content.text === "string"
+      ) {
+        if (!this.sessionChunks.has(sessionId)) {
+          this.sessionChunks.set(sessionId, []);
+        }
+        this.sessionChunks.get(sessionId).push(update.content.text);
+      }
+    }
+  }
+
+  /**
+   * 安全處理 ACP 反向權限請求：無人值守自動回覆時一律拒絕/取消。
+   */
+  _handleServerRequest(msg) {
+    if (!this.child || !this.child.stdin.writable) return;
+
+    if (msg.method === "session/request_permission") {
+      const options = msg.params?.options || [];
+      const rejectOpt = options.find(
+        (o) => o && (o.kind === "reject_once" || o.optionId === "reject_once")
+      );
+      const outcome = rejectOpt
+        ? { outcome: "selected", optionId: rejectOpt.optionId }
+        : { outcome: "cancelled" };
+      this._writeJson({ jsonrpc: "2.0", id: msg.id, result: { outcome } });
+      return;
+    }
+
+    this._writeJson({
+      jsonrpc: "2.0",
+      id: msg.id,
+      error: { code: -32601, message: `Unsupported client request: ${msg.method}` },
+    });
+  }
+
+  _writeJson(obj) {
+    if (this.child && this.child.stdin && this.child.stdin.writable) {
+      this.child.stdin.write(`${JSON.stringify(obj)}\n`);
+    }
+  }
+
+  _sendRequest(method, params, timeoutMs) {
+    if (!this.isRunning()) {
+      return Promise.reject(new Error("ACP 子程序未運作"));
+    }
+
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`ACP 方法 ${method} 逾時（${timeoutMs} ms）`));
+      }, timeoutMs);
+
+      this.pending.set(id, { resolve, reject, timer });
+      this._writeJson({ jsonrpc: "2.0", id, method, params });
+    });
+  }
+
+  _sendNotification(method, params) {
+    this._writeJson({ jsonrpc: "2.0", method, params });
+  }
+
+  /**
+   * 取得或建立指定 contextId 對應的 ACP session，並套用預設設定選項。
+   */
+  async ensureSession(contextId, persistedSessionId, cfg) {
+    if (cfg.continueContext !== false && this.contextSessions.has(contextId)) {
+      return this.contextSessions.get(contextId);
+    }
+
+    const cwd = cfg.workspace && fs.existsSync(cfg.workspace) ? cfg.workspace : process.cwd();
+    let sessionId = null;
+
+    if (cfg.continueContext !== false && persistedSessionId) {
+      try {
+        await this._sendRequest(
+          "session/load",
+          { sessionId: persistedSessionId, cwd, mcpServers: [] },
+          20000
+        );
+        sessionId = persistedSessionId;
+      } catch (err) {
+        process.stderr.write(
+          `[openclaw-a2a][acp] session/load 失敗，改建新 session: ${err.message}\n`
+        );
+      }
+    }
+
+    if (!sessionId) {
+      const res = await this._sendRequest(
+        "session/new",
+        { cwd, mcpServers: [] },
+        30000
+      );
+      sessionId = res && res.sessionId;
+      if (!sessionId) {
+        throw new Error("ACP session/new 未回傳有效的 sessionId");
+      }
+
+      // 套用設定選項（失敗僅記錄警告，不中斷回覆流程）
+      const optionsToSet = [];
+      if (cfg.model) optionsToSet.push(["model", cfg.model]);
+      if (cfg.effort) optionsToSet.push(["thought_level", cfg.effort]);
+      if (cfg.mode) optionsToSet.push(["mode", cfg.mode]);
+
+      for (const [configId, value] of optionsToSet) {
+        try {
+          await this._sendRequest(
+            "session/set_config_option",
+            { sessionId, configId, value },
+            10000
+          );
+        } catch (err) {
+          process.stderr.write(
+            `[openclaw-a2a][acp] 設定 ${configId}=${value} 失敗（略過）: ${err.message}\n`
+          );
+        }
+      }
+    }
+
+    if (cfg.continueContext !== false) {
+      this.contextSessions.set(contextId, sessionId);
+    }
+    return sessionId;
+  }
+
+  /**
+   * 對指定任務發送 prompt 並回傳完整回覆文字。同一 contextId 依序串行執行。
+   */
+  prompt({ contextId, taskId, text, persistedSessionId, fromPeer, config }) {
+    const prev = this.contextQueues.get(contextId) || Promise.resolve();
+    const current = prev
+      .catch(() => {})
+      .then(() => this._runPrompt({ contextId, taskId, text, persistedSessionId, fromPeer, config }));
+
+    this.contextQueues.set(contextId, current);
+    current.finally(() => {
+      if (this.contextQueues.get(contextId) === current) {
+        this.contextQueues.delete(contextId);
+      }
+    });
+    return current;
+  }
+
+  async _runPrompt({ contextId, taskId, text, persistedSessionId, fromPeer, config }) {
+    if (this.closed) {
+      throw new Error("ACP Client 已關閉");
+    }
+
+    await this.ensureStarted(config);
+    const sessionId = await this.ensureSession(contextId, persistedSessionId, config);
+
+    this.sessionChunks.set(sessionId, []);
+    this.activeTaskSessions.set(taskId, sessionId);
+
+    const timeoutMs =
+      typeof config.timeoutSec === "number" && config.timeoutSec > 0
+        ? config.timeoutSec * 1000
+        : 120000;
+
+    const wrappedText = `${buildAntiPingPongPrefix(fromPeer)}${text}`;
+
+    try {
+      const result = await this._sendRequest(
+        "session/prompt",
+        {
+          sessionId,
+          prompt: [{ type: "text", text: wrappedText }],
+        },
+        timeoutMs
+      );
+
+      const chunks = this.sessionChunks.get(sessionId) || [];
+      this.sessionChunks.delete(sessionId);
+      const replyText = chunks.join("").trim();
+
+      return {
+        sessionId,
+        text: replyText,
+        stopReason: (result && result.stopReason) || "end_turn",
+      };
+    } catch (err) {
+      if (err && /逾時/.test(err.message)) {
+        try {
+          this._sendNotification("session/cancel", { sessionId });
+        } catch {}
+      }
+      this.sessionChunks.delete(sessionId);
+      throw err;
+    } finally {
+      this.activeTaskSessions.delete(taskId);
+    }
+  }
+
+  /**
+   * 取消特定任務對應的 ACP session 執行。
+   */
+  cancelTask(taskId) {
+    const sessionId = this.activeTaskSessions.get(taskId);
+    if (!sessionId || !this.isRunning()) return false;
+    this._sendNotification("session/cancel", { sessionId });
+    return true;
+  }
+
+  _killChildOnly() {
+    if (this.child) {
+      try { this.child.stdin.end(); } catch {}
+      try { this.child.kill(); } catch {}
+    }
+  }
+
+  /**
+   * 優雅關閉常駐 `agy acp` 子程序。
+   */
+  close() {
+    this.closed = true;
+    this._killChildOnly();
+    this._resetState("closed");
+  }
+}
