@@ -13,7 +13,7 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
 
-const app = new App({ name: "Antigravity A2A 看板", version: "1.4.0" }, {});
+const app = new App({ name: "Antigravity A2A 看板", version: "1.6.0" }, {});
 
 const state = {
   snapshot: null,
@@ -55,12 +55,35 @@ function statusPill(st) {
   return `<span class="pill">${escapeHtml(st || "-")}</span>`;
 }
 
+function tokenModePill(mode) {
+  if (mode === "duplicate") return '<span class="pill err">Inbound 重複</span>';
+  if (mode === "same_in_out") return '<span class="pill warn">收發同組</span>';
+  if (mode === "missing_inbound") return '<span class="pill warn">未設 Inbound</span>';
+  if (mode === "shared") return '<span class="pill warn">共用 Token</span>';
+  return '<span class="pill ok">收發獨立</span>';
+}
+
 function renderStatusTab(snap) {
   const srv = snap.server || {};
   const ar = snap.autoReply || {};
   const stats = snap.stats || {};
   const addrs = Array.isArray(snap.localAddresses) ? snap.localAddresses : [];
   const peers = Array.isArray(snap.peers) ? snap.peers : [];
+  const warnings = Array.isArray(snap.securityWarnings) ? snap.securityWarnings : [];
+
+  const warnHtml = warnings.length
+    ? `<div class="card" style="display:flex;flex-direction:column;gap:5px;border-color:var(--warn)">
+         <strong style="font-size:12px;color:var(--warn)">安全警示（${warnings.length}）</strong>
+         ${warnings.map((w) => {
+           const cls = w.level === "critical" ? "err" : (w.level === "warn" ? "warn" : "");
+           const icon = w.level === "critical" ? "⛔" : (w.level === "warn" ? "⚠️" : "ℹ️");
+           return `<div style="display:flex;align-items:flex-start;gap:6px;font-size:11.5px">
+                     <span class="pill ${cls}" style="flex-shrink:0">${icon}</span>
+                     <span>${escapeHtml(w.message || "")}</span>
+                   </div>`;
+         }).join("")}
+       </div>`
+    : "";
 
   const localKv = addrs.length
     ? addrs.map((a) => `<div class="kv-k">${escapeHtml(a.interface)}</div><div class="kv-v">${escapeHtml(a.rpcUrl)}</div>`).join("")
@@ -88,7 +111,7 @@ function renderStatusTab(snap) {
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
                 <strong style="font-size:13px">${escapeHtml(p.name)}</strong>
                 ${p.isDefault ? '<span class="pill accent">預設</span>' : ""}
-                <span class="pill">${escapeHtml(p.tokenMode === "shared" ? "共用 Token" : "獨立 Token")}</span>
+                ${tokenModePill(p.tokenMode)}
               </div>
               ${badge}
             </div>
@@ -104,6 +127,7 @@ function renderStatusTab(snap) {
     : '<div class="empty">尚未設定任何 A2A Peer，請至本機設定頁新增。</div>';
 
   return `
+    ${warnHtml}
     <div class="card">
       <div class="card-head">
         <h2 class="card-title">本機 Antigravity 節點</h2>

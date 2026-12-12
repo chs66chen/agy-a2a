@@ -1,4 +1,4 @@
-# AGY A2A — Antigravity 雙向多代理外掛（v1.5.0）
+# AGY A2A — Antigravity 雙向多代理外掛（v1.6.0）
 
 **語言 / Language**: 繁體中文 | [English](README.en.md)
 
@@ -58,7 +58,7 @@ agy-a2a/
 │   ├── acp_client.mjs        # 常駐 agy acp stdio Client
 │   ├── setup_ui.mjs          # 本機 Web 管理控制台 HTML 產生器
 │   ├── dashboard.html        # 打包後的自包含 MCP App 看板頁面
-│   └── test_a2a_mcp.mjs      # 35 項端到端、安全防護與遷移測試套件
+│   └── test_a2a_mcp.mjs      # 42 項端到端、安全防護與遷移測試套件
 └── app/                      # MCP App 看板前端原始碼與打包工具
     ├── package.json
     ├── build.mjs
@@ -157,14 +157,17 @@ v1.5.0 起設定檔升級為 **schema v2**：取消全域共用 Token，改為�
 內建安全防護機制：
 - **VPN / 內網使用原則**：僅於受信任內網或 VPN 環境使用，避免直接暴露 HTTP Port `9999` 於公網。
 - **常數時間 Token 比對**：使用 `crypto.timingSafeEqual` 驗證 Bearer Token，降低時序攻擊風險。
-- **管理控制台全面防護（DNS Rebinding / CSRF / Clickjacking）**：`/setup` 與 `/api/*` 嚴格限定 `127.0.0.1` / `::1` loopback 連線與本機 `Host` 標頭，所有 `/api/*` 強制驗證 `Origin` / `Sec-Fetch-Site`、隨機 `X-AGY-Setup-Token` 與 `application/json`，並加上 `X-Frame-Options: DENY` 與 `Content-Security-Policy`。
+- **管理控制台全面防護（DNS Rebinding / CSRF / Clickjacking / 反向代理）**：`/setup` 與 `/api/*` 嚴格限定本機**直連** `127.0.0.1` / `::1`（偵測到 `Forwarded`、`X-Forwarded-For` 等代理標頭一律回 `403`）與本機 `Host` 標頭；所有 `/api/*` 強制驗證 `Origin` / `Sec-Fetch-Site`、隨機 `X-AGY-Setup-Token` 與 `application/json`，並加上 `X-Frame-Options: DENY` 與每次請求隨機 `CSP nonce`（移除 `script-src 'unsafe-inline'`）。
 - **禁止透過 Web API 篡改執行檔路徑**：`autoReply.agyPath` 於 `/setup` 為唯讀且禁止透過 `/api/setup` 修改；預設亦拒絕將 `agyPath` 指向 Node 腳本（`.js`/`.mjs`/`.cjs`）。
 - **多 Peer 任務與 Session 隔離**：`GetTask` / `CancelTask` 強制驗證 `fromPeer` 歸屬權；`SendMessage` 拒絕重複 `taskId`，並以 `${fromPeer}:${contextId}` 隔離各 Peer 的 ACP 對話 Session。
 - **SSRF、速率限制與檔案權限硬化**：Outbound URL 封鎖非 `http/https` 與常見雲端 Metadata 位址且拒絕跟隨 `3xx` 重導向；Inbound `401` 認證失敗超過門檻自動回傳 `429`；敏感設定／紀錄檔於支援平台設為 `0o600` 並限制 `inbox.json` 的 `tasks` 上限（500 筆）。
 - **防遞迴與權限隔離（提示詞注入防護）**：`agy acp` 子程序自動注入 `OPENCLAW_A2A_INBOUND_DISABLED=1` 與 `AGY_A2A_ACP_CHILD=1`，子程序內的本外掛**不提供任何 MCP 工具與資源**，並在無人值守自動回覆時預設拒絕／取消反向權限請求。
 - **每個 Peer 獨立收發 Token**：Inbound（對方 → 本機）與 Outbound（本機 → 對方）分開設定；偵測到重複或收發同一組 Token 時於 `/setup` 與 `a2a_server_status` 顯示警示。
 - **來源 IP 白名單**：全域 `inbound.allowedCidrs`（預設僅內網／VPN）與 Peer 專屬 `allowedCidrs`；監聽 `0.0.0.0`、偵測到公網 IP 介面或白名單過大時自動警示。
-- **Outbound Token 防外洩**：使用 `url` 參數覆寫目標時不附帶任何已儲存的 Token；透過對話工具變更 Peer 目標主機時自動清除其 Outbound Token；SSRF 防護涵蓋 IPv4-mapped IPv6 與 DNS 解析後位址。
+- **Outbound Token 防外洩與零 TOCTOU SSRF 防護**：MCP 工具已移除 `url` / `rpc_path` / `card_path` / `token` 臨時覆寫參數，僅允許呼叫已註冊 Peer；Outbound 預設僅允許內網 / VPN 位址（封鎖公網與本機 Loopback），並於連線建立前透過自訂 `lookup` 完成單次 DNS 解析驗證且限制回應大小（Agent Card 64KB / RPC 512KB）。
+- **Fail-Closed 白名單與 NAT 友善限流**：全域 `allowedCidrs` 禁止清空或填入公網網段；認證失敗限流僅阻擋無效 Token，不會因合法請求重置攻擊者計數，也不誤鎖同 IP 合法 Peer。
+- **子程序環境變數淨化與動態設定同步**：`agy acp` 子程序啟動前會剔除所有 A2A / Peer Token 環境變數，外部訊息以 `<untrusted_a2a_message>` 標籤隔離，且既有 Session 會於設定變更後自動同步最新 `effort` / `mode`。
+- **遷移備份檔提醒與清理**：`/setup` 會自動偵測 `*.bak-*` / `*.corrupt-*` 備份檔並提供一鍵清除。
 - **MCP 參數白名單與敏感設定保護**：伺服器依工具 schema 拒絕未宣告參數；沙盒、工作區、模式、監聽 Host、白名單與 Token 環境變數無法透過對話修改，對話工具也僅能「停用」自動回覆。
 - **流量與資源上限**：單則訊息長度、每個 Peer 每分鐘請求數、待處理任務數、HTTP 最大連線數與 ACP 並行數皆有上限；`inbox.json` / `peers.json` 採用原子寫入與跨程序檔案鎖。
 - **絕不洩漏 Token 明文**：MCP 工具輸出、看板快照與錯誤訊息皆不回傳 Token 明文。
@@ -203,7 +206,7 @@ v1.5.0 起設定檔升級為 **schema v2**：取消全域共用 Token，改為�
 
 ## 測試與重新打包看板
 
-### 執行端到端、安全防護與遷移測試（35 項）
+### 執行端到端、安全防護與遷移測試（42 項）
 
 ```bash
 node server/test_a2a_mcp.mjs

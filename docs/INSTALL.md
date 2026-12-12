@@ -2,7 +2,7 @@
 
 **語言 / Language**: 繁體中文 | [English](INSTALL.en.md) | [返回 README](../README.md)
 
-本文件說明如何在 **Windows**、**macOS** 與 **Linux** 上安裝、升級、設定、驗證並串接 **AGY A2A**（Antigravity 雙向多代理外掛 v1.5.0）。
+本文件說明如何在 **Windows**、**macOS** 與 **Linux** 上安裝、升級、設定、驗證並串接 **AGY A2A**（Antigravity 雙向多代理外掛 v1.6.0）。
 
 > [!CAUTION]
 > **嚴重警告：本外掛「一定只能在受信任內網或加密 VPN 環境內使用」！**
@@ -260,14 +260,16 @@ curl http://127.0.0.1:9999/health
 curl http://127.0.0.1:9999/.well-known/agent-card.json
 ```
 
-執行完整端到端、安全防護與遷移測試（35 項）：
+> 若你使用反向代理（例如 Caddy / Nginx）提供 HTTPS，**僅允許轉發 `/a2a/v1` 與 `/.well-known/agent-card.json`**，嚴禁轉發 `/`、`/setup` 與 `/api/*`（程式亦會自動拒絕帶有任何代理轉發標頭的管理介面請求）。
+
+執行完整端到端、安全防護與遷移測試（42 項）：
 
 ```bash
 cd ~/.gemini/config/plugins/agy-a2a
 node server/test_a2a_mcp.mjs
 ```
 
-（Windows PowerShell 請改用 `$env:USERPROFILE\.gemini\config\plugins\agy-a2a`。）全部通過時會顯示 `全部 35 項 ... 測試通過！`，exit code 為 `0`。
+（Windows PowerShell 請改用 `$env:USERPROFILE\.gemini\config\plugins\agy-a2a`。）全部通過時會顯示 `全部 42 項 ... 測試通過！`，exit code 為 `0`。
 
 ---
 

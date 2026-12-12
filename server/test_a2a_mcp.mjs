@@ -29,7 +29,7 @@ const SERVER_SCRIPT = path.join(__dirname, "a2a_mcp_server.mjs");
 
 const INITIAL_TOKEN = "test_shared_token_9876543210_abcdef";
 
-const TOTAL_TESTS = 35;
+const TOTAL_TESTS = 42;
 let passCount = 0;
 function pass(label) {
   passCount++;
@@ -47,6 +47,12 @@ function startMockOpenClawServer() {
     if (req.method === "GET" && reqUrl.pathname === "/redirect-card") {
       res.writeHead(302, { Location: "http://169.254.169.254/latest/meta-data" });
       res.end();
+      return;
+    }
+
+    if (req.method === "GET" && reqUrl.pathname === "/huge-card") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ name: "Huge", padding: "x".repeat(80 * 1024) }));
       return;
     }
 
@@ -177,6 +183,7 @@ function createMcpClient(configPath, inboxPath, inboundPort, extraEnv = {}) {
       OPENCLAW_A2A_PORT: String(inboundPort),
       A2A_ANTIGRAVITY_TOKEN: "",
       AGY_A2A_ALLOW_SCRIPT_ACP: "1",
+      AGY_A2A_ALLOW_LOOPBACK_OUTBOUND: "1",
       ...extraEnv,
     },
     stdio: ["pipe", "pipe", "pipe"],
@@ -327,7 +334,7 @@ async function main() {
       clientInfo: { name: "test-client", version: "0.0.1" },
     });
     assert.equal(initResp.result.serverInfo.name, "antigravity-a2a");
-    assert.equal(initResp.result.serverInfo.version, "1.5.0");
+    assert.equal(initResp.result.serverInfo.version, "1.6.0");
     assert.ok(initResp.result.capabilities.resources, "initialize 必須宣告 resources capability");
     assert.deepEqual((await client.send("ping", {})).result, {});
     pass("initialize 與 ping");
@@ -856,7 +863,7 @@ rl.on("line", (line) => {
       const dashCallResp = await acpClient.send("tools/call", { name: "a2a_dashboard", arguments: {} });
       const dashSc = dashCallResp.result.structuredContent;
       assert.ok(dashSc, "a2a_dashboard 必須回傳 structuredContent");
-      assert.equal(dashSc.version, "1.5.0");
+      assert.equal(dashSc.version, "1.6.0");
       assert.ok(Array.isArray(dashSc.messages) && dashSc.messages.length >= 2);
       assert.equal(JSON.stringify(dashSc).includes(ACP_TOKEN), false, "看板快照絕不可包含 Token 明文");
 
@@ -1263,13 +1270,14 @@ rl.on("line", (line) => {
       assert.equal(betaFromLoopback.status, 403, "Peer 專屬白名單不允許的來源必須回 403");
       pass("H4 獨立收發 Token 與 Peer 專屬來源白名單");
 
-      // 31. H1：使用 url 參數覆寫目標時，不可附帶任何已儲存的 Token
-      const beforeOverride = mockOpenClaw.receivedAuthHeaders.length;
+      // 31. H1 / R3-H2：url / rpc_path / card_path / token 覆寫參數已自 schema 移除，直接拒絕
       const overrideRes = await secClient.callTool("a2a_send_message", { peer: "alpha", url: mockBase, text: "override" });
-      assert.equal(overrideRes.isError, true, "未帶 Token 的覆寫請求應被遠端拒絕");
-      assert.equal(mockOpenClaw.receivedAuthHeaders.length, beforeOverride + 1);
-      assert.equal(mockOpenClaw.receivedAuthHeaders[beforeOverride].auth, "", "url 覆寫時絕不可送出已儲存的 Token");
-      pass("H1 url 覆寫不外洩已儲存的 Token");
+      assert.equal(overrideRes.isError, true);
+      assert.ok(overrideRes.text.includes("不允許的參數"), overrideRes.text);
+      const overrideDiscover = await secClient.callTool("a2a_discover", { peer: "alpha", url: mockBase });
+      assert.equal(overrideDiscover.isError, true);
+      assert.ok(overrideDiscover.text.includes("不允許的參數"), overrideDiscover.text);
+      pass("H1 / R3-H2 已移除 url / token 覆寫參數，禁止模型導向任意目標");
 
       // 32. M6 + H3：工具參數 schema 驗證與敏感設定禁止透過 MCP 修改
       const extraArg = await secClient.send("tools/call", {
@@ -1361,6 +1369,220 @@ rl.on("line", (line) => {
       childClient.close();
     }
     pass("H2 ACP 子程序模式不提供任何工具與資源");
+
+    // ===== 第三輪架構與網路防護強化測試（第 36～42 項） =====
+    const r3Port = await findFreePort();
+    const r3Dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-a2a-r3-test-"));
+    const r3ConfigPath = path.join(r3Dir, "peers.json");
+    const r3InboxPath = path.join(r3Dir, "inbox.json");
+    const r3BackupPath = path.join(r3Dir, "peers.json.v1.bak-20261212T000000Z");
+    const R3_VALID_IN = "r3_valid_inbound_token_11112222";
+    fs.writeFileSync(r3BackupPath, "{\"old\":true}\n");
+    fs.writeFileSync(
+      r3ConfigPath,
+      JSON.stringify({
+        schemaVersion: 2,
+        defaultPeer: "hugepeer",
+        inbound: {
+          enabled: true,
+          host: "127.0.0.1",
+          port: r3Port,
+          agentName: "R3Test",
+          blockingWaitMs: 0,
+          allowedCidrs: ["10.0.0.0/8", "192.168.0.0/16", "100.64.0.0/10"],
+        },
+        autoReply: { enabled: false },
+        peers: {
+          hugepeer: {
+            url: `http://127.0.0.1:${mockOpenClaw.port}`,
+            cardPath: "/huge-card",
+            inboundToken: R3_VALID_IN,
+            outboundToken: "r3_out_token_33334444",
+          },
+        },
+      }, null, 2)
+    );
+    const r3Client = createMcpClient(r3ConfigPath, r3InboxPath, r3Port, { AGY_A2A_AUTH_RATE_LIMIT: "2" });
+    try {
+      await waitForHealth(r3Port);
+
+      // 36. 反向代理標頭防護（R3-H1）
+      const proxySetup = await sendRawHttpRequest({
+        port: r3Port,
+        path: "/setup",
+        headers: { Host: `127.0.0.1:${r3Port}`, "X-Forwarded-For": "10.1.2.3" },
+      });
+      assert.equal(proxySetup.status, 403, "帶 X-Forwarded-For 存取 /setup 必須回 403");
+      const proxyApi = await sendRawHttpRequest({
+        port: r3Port,
+        path: "/api/setup",
+        headers: { Host: `127.0.0.1:${r3Port}`, Forwarded: "for=10.1.2.3" },
+      });
+      assert.equal(proxyApi.status, 403, "帶 Forwarded 存取 /api/setup 必須回 403");
+      const proxyPublicRpc = await sendRawHttpRequest({
+        port: r3Port,
+        method: "POST",
+        path: "/a2a/v1",
+        headers: {
+          Host: `127.0.0.1:${r3Port}`,
+          "Content-Type": "application/json",
+          "X-Forwarded-For": "8.8.8.8",
+          Authorization: `Bearer ${R3_VALID_IN}`,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "p1", method: "GetTask", params: { id: "x" } }),
+      });
+      assert.equal(proxyPublicRpc.status, 403, "反向代理轉發公網 IP 必須回 403");
+      const proxyBadHeader = await sendRawHttpRequest({
+        port: r3Port,
+        path: "/health",
+        headers: { Host: `127.0.0.1:${r3Port}`, "X-Forwarded-For": "not-an-ip" },
+      });
+      assert.equal(proxyBadHeader.status, 403, "無法解析的代理轉發標頭必須 Fail-Closed 回 403");
+      pass("R3-H1 反向代理標頭防護（封鎖 /setup 與公網轉發來源）");
+
+      // 37. Outbound 預設僅限內網 / VPN + 封鎖 Loopback + 零 TOCTOU lookup（R3-H2 / R3-H3）
+      assert.throws(
+        () => security.checkOutboundUrlSyntax("http://8.8.8.8/", { allowLoopback: false, allowPublic: false }),
+        /僅允許內網/
+      );
+      assert.throws(
+        () => security.checkOutboundUrlSyntax("http://127.0.0.1:8080/", { allowLoopback: false, allowPublic: false }),
+        /僅允許內網/
+      );
+      await assert.rejects(
+        security.safeHttpRequest("http://rebind.example:80/", {
+          allowLoopback: false,
+          allowPublic: false,
+          lookupFn: (_host, _opts, cb) => cb(null, [{ address: "169.254.169.254", family: 4 }]),
+        }),
+        /受封鎖位址/
+      );
+      await assert.rejects(
+        security.safeHttpRequest("http://pub.example:80/", {
+          allowLoopback: false,
+          allowPublic: false,
+          lookupFn: (_host, _opts, cb) => cb(null, [{ address: "8.8.8.8", family: 4 }]),
+        }),
+        /受封鎖位址/
+      );
+      pass("R3-H2 / R3-H3 Outbound 內網限制、預設封鎖 Loopback 與零 TOCTOU DNS 檢查");
+
+      // 38. Outbound 回應大小串流上限（R3-M3）
+      const hugeRes = await r3Client.callTool("a2a_discover", { peer: "hugepeer" });
+      assert.equal(hugeRes.isError, true);
+      assert.ok(hugeRes.text.includes("過大"), hugeRes.text);
+      pass("R3-M3 Outbound Agent Card 串流大小上限（64KB）");
+
+      // 39. Fail-Closed 白名單 + NAT 友善認證速率限制（R3-M4）
+      const r3HtmlResp = await fetch(`http://127.0.0.1:${r3Port}/setup`);
+      const r3Html = await r3HtmlResp.text();
+      const r3Csrf = extractCsrfToken(r3Html);
+      const emptyCidrResp = await fetch(`http://127.0.0.1:${r3Port}/api/setup`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-AGY-Setup-Token": r3Csrf },
+        body: JSON.stringify({ allowedCidrs: "" }),
+      });
+      assert.equal(emptyCidrResp.status, 400, "不可清空全域白名單");
+      const pubCidrResp = await fetch(`http://127.0.0.1:${r3Port}/api/setup`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-AGY-Setup-Token": r3Csrf },
+        body: JSON.stringify({ allowedCidrs: "0.0.0.0/0" }),
+      });
+      assert.equal(pubCidrResp.status, 400, "不可加入 0.0.0.0/0 公網網段");
+
+      for (let i = 0; i < 2; i++) {
+        const bad = await fetch(`http://127.0.0.1:${r3Port}/a2a/v1`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer wrong-nat" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: `nat-${i}`, method: "GetTask", params: { id: "x" } }),
+        });
+        assert.equal(bad.status, 401);
+      }
+      const validDuringLimit = await fetch(`http://127.0.0.1:${r3Port}/a2a/v1`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${R3_VALID_IN}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "nat-ok", method: "GetTask", params: { id: "missing" } }),
+      });
+      assert.equal(validDuringLimit.status, 200, "同 IP 合法 Peer 不得被攻擊者失敗次數誤鎖");
+      const stillThrottled = await fetch(`http://127.0.0.1:${r3Port}/a2a/v1`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer wrong-nat-again" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "nat-429", method: "GetTask", params: { id: "x" } }),
+      });
+      assert.equal(stillThrottled.status, 429, "合法請求不得歸零攻擊者的失敗計數");
+      pass("R3-M4 Fail-Closed 白名單與 NAT 友善認證速率限制");
+
+      // 40. ACP 子程序環境變數淨化 + 既有 Session 動態更新設定（R3-M1 / R3-M5）
+      const { AgyAcpClient } = await import("./acp_client.mjs");
+      process.env.TEST_MY_PEER_SECRET = "should_be_stripped";
+      process.env.OPENCLAW_A2A_SECRET_CHECK = "should_be_stripped";
+      const envClient = new AgyAcpClient();
+      const childEnv = envClient._buildChildEnv(["TEST_MY_PEER_SECRET"]);
+      assert.equal(childEnv.TEST_MY_PEER_SECRET, undefined);
+      assert.equal(childEnv.OPENCLAW_A2A_SECRET_CHECK, undefined);
+      assert.equal(childEnv.AGY_A2A_ACP_CHILD, "1");
+      delete process.env.TEST_MY_PEER_SECRET;
+      delete process.env.OPENCLAW_A2A_SECRET_CHECK;
+
+      const optUpdates = [];
+      const optClient = new AgyAcpClient();
+      optClient._sendRequest = async (method, params) => {
+        if (method === "session/set_config_option") optUpdates.push(params);
+        if (method === "session/new") return { sessionId: "dyn-s1" };
+        return {};
+      };
+      await optClient.ensureSession("dyn-ctx", null, { effort: "high", mode: "accept-edits", continueContext: true });
+      await optClient.ensureSession("dyn-ctx", null, { effort: "high", mode: "accept-edits", continueContext: true });
+      assert.equal(optUpdates.length, 2, "相同設定不可重複送出");
+      await optClient.ensureSession("dyn-ctx", null, { effort: "low", mode: "plan", continueContext: true });
+      assert.equal(optUpdates.length, 4, "設定變更後既有 Session 必須同步更新");
+      assert.equal(optUpdates[3].value, "plan");
+      pass("R3-M1 / R3-M5 ACP 子程序環境變數淨化與既有 Session 動態設定同步");
+
+      // 41. IPv6 去括號、timeoutSec/mode/effort 驗證、CSP nonce 與遷移備份檔清理（R3-L1/L2/L4/L5）
+      const r3Csp = r3HtmlResp.headers.get("content-security-policy") || "";
+      assert.ok(/script-src 'nonce-[A-Za-z0-9+/=]+'/.test(r3Csp), `CSP script-src 必須使用 nonce：${r3Csp}`);
+      assert.equal(r3Csp.includes("script-src 'self' 'unsafe-inline'"), false);
+      assert.ok(/<script nonce="[A-Za-z0-9+/=]+">/.test(r3Html));
+
+      const badTimeout = await fetch(`http://127.0.0.1:${r3Port}/api/setup`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-AGY-Setup-Token": r3Csrf },
+        body: JSON.stringify({ autoReply: { timeoutSec: 9999999 } }),
+      });
+      assert.equal(badTimeout.status, 400, "timeoutSec 超過 600 必須拒絕");
+      const badMode = await fetch(`http://127.0.0.1:${r3Port}/api/setup`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-AGY-Setup-Token": r3Csrf },
+        body: JSON.stringify({ autoReply: { mode: "unsafe-mode" } }),
+      });
+      assert.equal(badMode.status, 400, "無效 mode 必須拒絕");
+      const ipv6HostRes = await fetch(`http://127.0.0.1:${r3Port}/api/setup`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-AGY-Setup-Token": r3Csrf },
+        body: JSON.stringify({ inboundHost: "[::1]" }),
+      }).then((r) => r.json());
+      assert.equal(ipv6HostRes.inbound.host, "::1", "IPv6 括號必須自動正規化");
+      assert.ok(ipv6HostRes.backupFiles.some((b) => b.name.includes(".bak-")), "必須偵測到遷移備份檔");
+
+      const cleanRes = await fetch(`http://127.0.0.1:${r3Port}/api/cleanup-backups`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-AGY-Setup-Token": r3Csrf },
+        body: "{}",
+      }).then((r) => r.json());
+      assert.equal(cleanRes.backupFiles.length, 0, "清除後不可再有備份檔");
+      assert.equal(fs.existsSync(r3BackupPath), false);
+      pass("R3-L1/L2/L4/L5 IPv6 正規化、參數上限、CSP nonce 與備份檔清理");
+
+      // 42. 新版看板 HTML 包含安全警示渲染與正確標籤（R3-L3）
+      const dashRead = await r3Client.send("resources/read", { uri: "ui://antigravity-a2a/dashboard.html" });
+      const dashHtml = dashRead.result.contents[0].text;
+      assert.ok(dashHtml.includes("securityWarnings") && dashHtml.includes("same_in_out"));
+      pass("R3-L3 新版看板資源包含安全警示與收發 Token 狀態標籤");
+    } finally {
+      await r3Client.closeStdinAndWaitExit(2000).catch(() => r3Client.close());
+      fs.rmSync(r3Dir, { recursive: true, force: true });
+    }
 
     assert.equal(passCount, TOTAL_TESTS, `預期 ${TOTAL_TESTS} 項測試，實際通過 ${passCount} 項`);
     console.log(`\n全部 ${TOTAL_TESTS} 項 AGY A2A 端到端、安全防護與遷移測試通過！`);

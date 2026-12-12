@@ -5,7 +5,7 @@ description: AGY A2A 多代理雙向通訊：透過標準 A2A v1.0 協定與 Ope
 
 # AGY A2A 多代理操作指南
 
-本外掛提供 **AGY A2A** 雙向 MCP Server（v1.5.0）：
+本外掛提供 **AGY A2A** 雙向 MCP Server（v1.6.0）：
 - **Outbound（Antigravity → 其他代理）**：支援多個 Peer（如 `openclaw`、`hermes`），可指定 `peer` 名稱探索 Agent Card 與派發任務。
 - **Inbound（其他代理 → Antigravity）**：內建 HTTP Server（預設 `0.0.0.0:9999`），每個 Peer 使用獨立的 Inbound / Outbound Token 與來源 IP 白名單，並記錄 `fromPeer` 來源名稱。
 - **輔助側邊欄即時看板（MCP App）**：透過 `a2a_dashboard` 或側邊欄開啟互動式看板，即時檢視連線狀態、雙向時間軸與快速發訊。
@@ -15,10 +15,10 @@ description: AGY A2A 多代理雙向通訊：透過標準 A2A v1.0 協定與 Ope
 ## 可用工具（12 個對話工具）
 
 1. **`a2a_list_peers`**：列出已設定的所有 Peers、Token 來源與本機設定頁網址（不含 Token 明文）。
-2. **`a2a_discover`**：探索指定 Peer 的 Agent Card。
-3. **`a2a_send_message`**：發送任務給指定 Peer（`SendMessage`，`-32601` 自動 fallback `message/send`）。
-4. **`a2a_get_task`**：查詢遠端任務狀態（`GetTask`，fallback `tasks/get`）。
-5. **`a2a_cancel_task`**：取消遠端任務（`CancelTask`，fallback `tasks/cancel`）。
+2. **`a2a_discover`**：探索已註冊 Peer 的 Agent Card。
+3. **`a2a_send_message`**：發送任務給已註冊 Peer（`SendMessage`，`-32601` 自動 fallback `message/send`）。
+4. **`a2a_get_task`**：查詢已註冊 Peer 的遠端任務狀態（`GetTask`，fallback `tasks/get`）。
+5. **`a2a_cancel_task`**：取消已註冊 Peer 上的遠端任務（`CancelTask`，fallback `tasks/cancel`）。
 6. **`a2a_configure_peer`**：新增／更新 Peer（URL、路徑、`outbound_token`、`generate_inbound_token`）與少量非敏感設定。沙盒、工作區、模式、監聽 Host、白名單與 Token 環境變數僅能於本機 `/setup` 修改；變更既有 Peer 的目標主機會清除其 Outbound Token。
 7. **`a2a_generate_token`**：為指定 `peer` 輪替 Inbound Token（僅回傳遮罩摘要）。
 8. **`a2a_server_status`**：查詢本機 Port `9999`、`acpRunning`、`rpcUrl`、`setupUrl` 與待處理任務數。

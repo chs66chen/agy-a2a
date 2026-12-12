@@ -1,4 +1,4 @@
-# AGY A2A — Bidirectional Multi-Agent A2A Plugin for Antigravity (v1.5.0)
+# AGY A2A — Bidirectional Multi-Agent A2A Plugin for Antigravity (v1.6.0)
 
 **Language / 語言**: [繁體中文](README.md) | English
 
@@ -58,7 +58,7 @@ agy-a2a/
 │   ├── acp_client.mjs        # Persistent agy acp stdio client
 │   ├── setup_ui.mjs          # Local Web Setup Console HTML generator
 │   ├── dashboard.html        # Bundled self-contained MCP App dashboard
-│   └── test_a2a_mcp.mjs      # 35-case end-to-end, security & migration test suite
+│   └── test_a2a_mcp.mjs      # 42-case end-to-end, security & migration test suite
 └── app/                      # MCP App dashboard source & build script
     ├── package.json
     ├── build.mjs
@@ -157,14 +157,17 @@ Incoming A2A messages are handled by a persistent `agy acp` subprocess by defaul
 Built-in safeguards:
 - **VPN / LAN Only**: Designed for trusted VPN overlay networks or private LANs; avoid exposing HTTP port `9999` to the public internet.
 - **Constant-Time Token Comparison**: Uses `crypto.timingSafeEqual` for Bearer Token checks.
-- **Hardened Setup Console (DNS Rebinding / CSRF / Clickjacking)**: `/setup` and `/api/*` enforce loopback source IPs and strict local `Host` headers. All `/api/*` calls require valid `Origin`/`Sec-Fetch-Site`, a per-launch `X-AGY-Setup-Token` CSRF token, and `application/json` for write endpoints, plus `X-Frame-Options: DENY` and `Content-Security-Policy`.
+- **Hardened Setup Console (DNS Rebinding / CSRF / Clickjacking / Reverse Proxy)**: `/setup` and `/api/*` require **direct** loopback connections (`127.0.0.1` / `::1`; requests carrying `Forwarded` / `X-Forwarded-For` etc. receive `403`) and strict local `Host` headers. All `/api/*` calls enforce `Origin`/`Sec-Fetch-Site`, a per-launch `X-AGY-Setup-Token`, and `application/json`, plus `X-Frame-Options: DENY` and a per-request CSP `nonce` (no `script-src 'unsafe-inline'`).
 - **Web API `agyPath` Lockdown**: `autoReply.agyPath` is read-only in `/setup` and blocked from changes via `POST /api/setup`. Running Node scripts (`.js`/`.mjs`/`.cjs`) as `agyPath` is disallowed by default.
 - **Per-Peer Task & Session Isolation**: `GetTask`/`CancelTask` verify `fromPeer` ownership, `SendMessage` rejects duplicate `taskId` values, and ACP sessions are isolated under `${fromPeer}:${contextId}`.
 - **SSRF, Rate Limiting & File Permissions**: Outbound URLs allow only `http:`/`https:`, block common cloud metadata hosts, and refuse `3xx` redirects (`redirect: "manual"`). Repeated Inbound `401` failures trigger `429 Too Many Requests`. Sensitive files use mode `0o600` on supported platforms, and `inbox.json` caps stored `tasks` at 500 entries.
 - **Anti-Recursion & Permission Isolation (Prompt-Injection Defense)**: Injects `OPENCLAW_A2A_INBOUND_DISABLED=1` and `AGY_A2A_ACP_CHILD=1` into the `agy acp` child process, where this plugin exposes **no MCP tools or resources**, and automatically rejects/cancels reverse permission requests in unattended mode.
 - **Separate Per-Peer Inbound / Outbound Tokens**: Duplicate inbound tokens or the same token used in both directions trigger warnings in `/setup` and `a2a_server_status`.
 - **Source IP Allowlist**: Global `inbound.allowedCidrs` (LAN/VPN only by default) plus per-peer `allowedCidrs`; warnings are raised for `0.0.0.0` binding, public IP interfaces, or overly broad allowlists.
-- **Outbound Token Leak Prevention**: `url` overrides never attach stored tokens; changing a peer's target host via the chat tool clears its Outbound Token; SSRF checks cover IPv4-mapped IPv6 and DNS-resolved addresses.
+- **Outbound Exfiltration & Zero-TOCTOU SSRF Defense**: Ad-hoc `url`/`rpc_path`/`card_path`/`token` override arguments are removed from MCP tools so only registered peers can be called. Outbound requests allow LAN/VPN IPs only by default (blocking public and loopback IPs), validate DNS inside a custom `lookup` callback on socket creation, and enforce streaming response caps (64KB Agent Card / 512KB RPC).
+- **Fail-Closed Allowlist & NAT-Safe Rate Limiting**: Global `allowedCidrs` cannot be cleared or contain public ranges. Auth failure throttling only blocks invalid tokens, never resets failure counters on valid calls, and does not lock out legitimate peers behind the same NAT IP.
+- **Child Env Scrubbing & Dynamic Session Options**: Before spawning `agy acp`, all A2A and peer token env vars are stripped, inbound text is wrapped in `<untrusted_a2a_message>`, and existing sessions dynamically re-apply changed `effort`/`mode` options.
+- **Migration Backup Cleanup**: `/setup` detects leftover `*.bak-*` / `*.corrupt-*` files and provides a one-click cleanup button.
 - **MCP Argument Allowlist & Sensitive Settings Protection**: The server rejects undeclared tool arguments; sandbox, workspace, mode, listen host, allowlist, and token env variables cannot be changed via chat, and the chat tool can only disable auto-reply.
 - **Traffic & Resource Limits**: Message size, per-peer requests per minute, pending tasks, HTTP connections, and ACP concurrency are all capped; `inbox.json` / `peers.json` use atomic writes and cross-process file locks.
 - **No Plaintext Token Leakage**: MCP tool outputs, dashboard snapshots, and sanitized error messages never return plaintext tokens.
@@ -203,7 +206,7 @@ Default bind address: `0.0.0.0:9999` (configurable via `inbound.host` / `inbound
 
 ## Testing & Rebuilding the Dashboard
 
-### Run End-to-End, Security & Migration Tests (35 Cases)
+### Run End-to-End, Security & Migration Tests (42 Cases)
 
 ```bash
 node server/test_a2a_mcp.mjs

@@ -1,15 +1,15 @@
 /**
- * OpenClaw A2A 雙向 MCP Server（零依賴 Node.js 實作 v1.1.0）
+ * AGY A2A 雙向 MCP Server（零依賴 Node.js 實作 v1.6.0）
  *
  * 功能特色：
- * 1. Outbound（Antigravity → OpenClaw）：支援 A2A v1.0 JSON-RPC 2.0，
+ * 1. Outbound（Antigravity → 遠端代理）：支援 A2A v1.0 JSON-RPC 2.0，
  *    並於遠端回傳 -32601 時自動 fallback 至 v0.3 legacy 方法。
- * 2. Inbound（OpenClaw → Antigravity）：內建 HTTP Server（預設 0.0.0.0:9999），
+ *    預設僅允許連線至已註冊 Peer 的內網 / VPN 位址（零 TOCTOU 連線層 DNS 綁定）。
+ * 2. Inbound（遠端代理 → Antigravity）：內建 HTTP Server（預設 0.0.0.0:9999），
  *    提供 Agent Card、/health、/a2a/v1（與 /a2a），支援同步阻塞回覆與非同步輪詢。
- * 3. 共用連線 Token：Inbound 與 Outbound 預設共用同一組 Token，使用 timingSafeEqual 驗證；
- *    若未設定則於啟動時自動產生 256-bit 安全 Token 並寫回 peers.json。
- * 4. 本機 Web 設定頁（/setup）：僅限 loopback（127.0.0.1 / ::1）存取，提供欄位輸入、
- *    一鍵自動產生 Token 與即時 OpenClaw 設定範本複製。
+ * 3. 獨立收發 Token：每個 Peer 各自設定 Inbound / Outbound Token（SHA-256 + timingSafeEqual）。
+ * 4. 本機 Web 設定頁（/setup）：僅限本機直連 loopback（禁止反向代理轉發）存取，
+ *    強制驗證 Host / Origin / CSRF Token 與每次請求隨機 CSP nonce。
  *
  * 支援獨立背景模式：`node a2a_mcp_server.mjs --daemon`
  */
@@ -26,16 +26,19 @@ import { AgyAcpClient } from "./acp_client.mjs";
 import {
   ipInCidrs,
   isLoopbackIp,
+  isLanOrVpnIp,
   checkOutboundUrlSyntax,
-  assertOutboundUrlAllowed,
+  safeHttpRequest,
   validateToolArgs,
   safeTokenEquals,
   sha256Hex,
-  atomicWriteFileSync,
-  withFileLockSync,
+  atomicWriteFile,
+  withFileLock,
   SlidingWindowLimiter,
   analyzeNetworkExposure,
-  normalizeCidrListStrict,
+  validatePrivateAllowlistCidrs,
+  hasProxyForwardingHeaders,
+  extractForwardedClientIps,
   normalizeIp,
 } from "./security.mjs";
 import { migrateConfigObject, migrateInboxObject, migrateFiles, isValidPeerName } from "./migrate.mjs";
@@ -48,7 +51,7 @@ const IS_DAEMON = process.argv.includes("--daemon");
 // ACP 子程序模式：由常駐 agy acp 載入時不啟動 Inbound、不執行遷移，且不提供任何 MCP 工具
 const IS_ACP_CHILD =
   process.env.OPENCLAW_A2A_INBOUND_DISABLED === "1" || process.env.AGY_A2A_ACP_CHILD === "1";
-const PLUGIN_VERSION = "1.5.0";
+const PLUGIN_VERSION = "1.6.0";
 
 // 設定檔與收件匣檔案路徑（可由環境變數覆寫，方便測試與多環境部署）
 const CONFIG_PATH = process.env.OPENCLAW_A2A_CONFIG
@@ -79,9 +82,19 @@ const MAX_INBOX_TASKS = 500;
 const MAX_CONTEXT_MAP_ENTRIES = 500;
 const MAX_REPLY_CHARS = 65536;
 const MAX_REQUEST_BODY_BYTES = 256 * 1024;
+const MAX_OUTBOUND_RPC_BYTES = 512 * 1024;
+const MAX_AGENT_CARD_BYTES = 64 * 1024;
+const MAX_RAW_RETURN_BYTES = 16 * 1024;
 const AUTH_RATE_WINDOW_MS = 60 * 1000;
-const SETUP_CSP =
-  "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+const ALLOWED_EFFORTS = new Set(["low", "medium", "high", "xhigh", ""]);
+const ALLOWED_MODES = new Set(["auto", "default", "accept-edits", "plan"]);
+
+function buildSetupCsp(nonce) {
+  return `default-src 'self'; script-src 'nonce-${nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`;
+}
+
+// loadConfig mtime 記憶體快取（避免每次請求重複同步讀檔與跑遷移）
+let configCache = { key: "", config: null };
 
 // 追蹤各來源 IP 的 401 / 403 認證失敗紀錄與各 Peer 的請求頻率
 const authFailureLimiter = new SlidingWindowLimiter(AUTH_RATE_WINDOW_MS, 1000);
@@ -257,8 +270,38 @@ function recordAuthFailure(remoteIp) {
   authFailureLimiter.record(remoteIp || "unknown");
 }
 
-function clearAuthFailures(remoteIp) {
-  if (remoteIp) authFailureLimiter.reset(remoteIp);
+/**
+ * 列出設定檔與收件匣同目錄下的遷移備份／損毀快照檔（僅回傳檔名與大小，不回傳內容）。
+ */
+function listMigrationBackups() {
+  const found = [];
+  const seen = new Set();
+  for (const target of [CONFIG_PATH, INBOX_PATH]) {
+    const dir = path.dirname(target);
+    const base = path.basename(target);
+    let entries;
+    try {
+      entries = fs.readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const name of entries) {
+      const isBackup =
+        (name.startsWith(`${base}.v`) && name.includes(".bak-")) ||
+        name.startsWith(`${base}.corrupt-`);
+      if (!isBackup) continue;
+      const fullPath = path.join(dir, name);
+      if (seen.has(fullPath)) continue;
+      seen.add(fullPath);
+      try {
+        const st = fs.statSync(fullPath);
+        if (st.isFile()) {
+          found.push({ name, fullPath, size: st.size, mtime: st.mtime.toISOString() });
+        }
+      } catch {}
+    }
+  }
+  return found;
 }
 
 /**
@@ -346,6 +389,14 @@ function buildSecurityWarnings(config) {
       message: `Peer ${hygiene.missingInbound.join("、")} 尚未設定 Inbound Token，對方無法呼叫本機`,
     });
   }
+  const backups = listMigrationBackups();
+  if (backups.length > 0) {
+    warnings.push({
+      level: "warn",
+      code: "MIGRATION_BACKUP_PRESENT",
+      message: `偵測到 ${backups.length} 個舊版遷移備份檔（內含明文 Token），確認升級正常後請於管理控制台清除或妥善封存`,
+    });
+  }
   return warnings;
 }
 
@@ -362,6 +413,25 @@ function joinUrl(baseUrl, subPath) {
  * 讀取並正規化 peers.json 設定檔（任何舊版 schema 皆於記憶體內轉換為 v2）。
  */
 function loadConfig() {
+  let statKey = "missing";
+  try {
+    const st = fs.statSync(CONFIG_PATH);
+    // 檔案修改時間距今超過 50ms 才啟用快取，避免同一時間窗內寫入被舊快取遮蔽
+    if (Date.now() - st.mtimeMs > 50) {
+      statKey = `${st.mtimeMs}:${st.size}`;
+    } else {
+      statKey = "";
+    }
+  } catch (err) {
+    if (!err || err.code !== "ENOENT") statKey = "";
+  }
+
+  const envSig = `${process.env.OPENCLAW_A2A_PORT || ""}|${process.env.OPENCLAW_A2A_AUTO_REPLY || ""}`;
+  const fullKey = statKey ? `${statKey}|${envSig}` : "";
+  if (fullKey && configCache.key === fullKey && configCache.config) {
+    return configCache.config;
+  }
+
   let parsed = {};
   try {
     const raw = fs.readFileSync(CONFIG_PATH, "utf8");
@@ -382,6 +452,10 @@ function loadConfig() {
   if (envAutoReply === "0") config.autoReply.enabled = false;
   else if (envAutoReply === "1") config.autoReply.enabled = true;
   if (!config.autoReply.agyPath) config.autoReply.agyPath = DEFAULT_AGY_PATH;
+
+  if (fullKey) {
+    configCache = { key: fullKey, config };
+  }
   return config;
 }
 
@@ -393,13 +467,14 @@ function getLimit(config, key, envName) {
 }
 
 /**
- * 寫回 peers.json 設定檔（schema v2、原子寫入、跨程序檔案鎖）。
+ * 寫回 peers.json 設定檔（schema v2、非同步原子寫入與跨程序檔案鎖）。
  */
-function saveConfig(config) {
+async function saveConfig(config) {
   const payload = { ...config, schemaVersion: 2 };
-  withFileLockSync(CONFIG_PATH, () => {
-    writeSensitiveFile(CONFIG_PATH, `${JSON.stringify(payload, null, 2)}\n`);
+  await withFileLock(CONFIG_PATH, async () => {
+    await atomicWriteFile(CONFIG_PATH, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
   });
+  configCache = { key: "", config: null };
 }
 
 /**
@@ -494,7 +569,7 @@ function loadInboxStore() {
 /**
  * 寫回持久化收件匣 inbox.json（schema v2、限制筆數、原子寫入）。
  */
-function saveInboxStore(store) {
+async function saveInboxStore(store) {
   const allTasks = Array.isArray(store.tasks) ? store.tasks : [];
   let trimmedTasks = allTasks;
   if (allTasks.length > MAX_INBOX_TASKS) {
@@ -510,27 +585,26 @@ function saveInboxStore(store) {
       ? Object.fromEntries(ctxEntries.slice(-MAX_CONTEXT_MAP_ENTRIES))
       : rawCtx;
 
-  withFileLockSync(INBOX_PATH, () => {
-    writeSensitiveFile(
-      INBOX_PATH,
-      `${JSON.stringify({
-        schemaVersion: 2,
-        tasks: trimmedTasks,
-        outbound: (store.outbound || []).slice(-100),
-        contextMap: trimmedCtx,
-      }, null, 2)}\n`
-    );
-  });
+  await atomicWriteFile(
+    INBOX_PATH,
+    `${JSON.stringify({
+      schemaVersion: 2,
+      tasks: trimmedTasks,
+      outbound: (store.outbound || []).slice(-100),
+      contextMap: trimmedCtx,
+    }, null, 2)}\n`,
+    { mode: 0o600 }
+  );
 }
 
 /**
- * 在檔案鎖保護下「讀取 → 修改 → 寫回」收件匣，避免跨程序遺失更新。
+ * 在非同步檔案鎖保護下「讀取 → 修改 → 寫回」收件匣，避免跨程序遺失更新且不阻塞事件迴圈。
  */
-function mutateInboxStore(mutator) {
-  return withFileLockSync(INBOX_PATH, () => {
+async function mutateInboxStore(mutator) {
+  return withFileLock(INBOX_PATH, async () => {
     const store = loadInboxStore();
-    const result = mutator(store);
-    saveInboxStore(store);
+    const result = await mutator(store);
+    await saveInboxStore(store);
     return result;
   });
 }
@@ -547,9 +621,9 @@ function truncateReply(text) {
 /**
  * 記錄一筆 Outbound 對話（不含任何 Token 明文），供看板即時顯示。
  */
-function recordOutboundEntry(entry) {
+async function recordOutboundEntry(entry) {
   try {
-    mutateInboxStore((store) => {
+    await mutateInboxStore((store) => {
       store.outbound.push(entry);
       if (store.outbound.length > 100) {
         store.outbound = store.outbound.slice(-100);
@@ -577,6 +651,11 @@ async function triggerAutoReply(task) {
   const contextKey = `${task.fromPeer || "unknown"}:${task.contextId}`;
   const persistedSessionId = loadInboxStore().contextMap[contextKey] || null;
   const peerSecret = getPeerInbound(config.peers[task.fromPeer]).token;
+  const secretEnvNames = [];
+  for (const p of Object.values(config.peers || {})) {
+    if (p && p.inboundTokenEnv) secretEnvNames.push(p.inboundTokenEnv);
+    if (p && p.outboundTokenEnv) secretEnvNames.push(p.outboundTokenEnv);
+  }
 
   try {
     const res = await acpClient.prompt({
@@ -586,9 +665,10 @@ async function triggerAutoReply(task) {
       persistedSessionId,
       fromPeer: task.fromPeer || "A2A",
       config: config.autoReply,
+      secretEnvNames,
     });
 
-    const updated = mutateInboxStore((store) => {
+    const updated = await mutateInboxStore((store) => {
       const idx = store.tasks.findIndex((t) => t.id === task.id);
       // 若已被人工回覆或取消，則不覆寫狀態
       if (idx === -1 || store.tasks[idx].state !== "TASK_STATE_WORKING") return null;
@@ -607,7 +687,7 @@ async function triggerAutoReply(task) {
   } catch (err) {
     const safeMsg = sanitizeError(err, peerSecret);
     process.stderr.write(`[agy-a2a][auto-reply] 任務 ${task.id} 自動回覆失敗: ${safeMsg}\n`);
-    const updated = mutateInboxStore((store) => {
+    const updated = await mutateInboxStore((store) => {
       const idx = store.tasks.findIndex((t) => t.id === task.id);
       if (idx === -1 || store.tasks[idx].state !== "TASK_STATE_WORKING") return null;
       Object.assign(store.tasks[idx], {
@@ -697,70 +777,53 @@ function toSafePeerSummary(name, peer, defaultPeer) {
 }
 
 /**
- * 解析 Outbound 目標連線資訊與 Token。
- * - 使用已註冊 Peer：Token 優先序為 參數 token > Peer outboundTokenEnv 環境變數 > Peer outboundToken。
- * - 使用 url 參數覆寫目標：一律不附帶任何已儲存的 Token，僅使用同次呼叫明確傳入的 token（防止 Token 被導向任意主機）。
+ * 解析已註冊 Peer 的 Outbound 連線資訊與 Token（不允許透過工具參數覆寫 URL / 路徑 / Token）。
  */
 function resolveTarget(args = {}) {
   const config = loadConfig();
-  const usingUrlOverride = typeof args.url === "string" && args.url.trim().length > 0;
   const peerName = args.peer || config.defaultPeer || Object.keys(config.peers)[0] || null;
   const peer = peerName && config.peers[peerName] ? config.peers[peerName] : null;
 
-  const baseUrl = usingUrlOverride ? args.url.trim() : (peer && peer.url) || "";
-  if (!baseUrl) {
+  if (!peer || !peer.url) {
     throw new Error(
       peerName
-        ? `找不到 peer "${peerName}" 的 URL，請先使用 a2a_configure_peer 設定或直接傳入 url 參數。`
-        : "尚未設定任何 A2A peer，請先使用 a2a_configure_peer 設定或直接傳入 url 參數。"
+        ? `找不到已註冊的 peer "${peerName}"（或缺少 URL），請先於本機 /setup 管理控制台或使用 a2a_configure_peer 設定。`
+        : "尚未設定任何 A2A peer，請先於本機 /setup 管理控制台設定。"
     );
   }
 
-  const rpcPath = args.rpc_path || (peer && peer.rpcPath) || DEFAULT_RPC_PATH;
-  const cardPath = args.card_path || (peer && peer.cardPath) || DEFAULT_CARD_PATH;
+  const rpcPath = peer.rpcPath || DEFAULT_RPC_PATH;
+  const cardPath = peer.cardPath || DEFAULT_CARD_PATH;
   const timeoutMs =
     typeof args.timeout_ms === "number" && args.timeout_ms > 0
       ? Math.min(args.timeout_ms, 300000)
       : DEFAULT_TIMEOUT_MS;
 
-  let token = null;
-  if (typeof args.token === "string" && args.token.length > 0) {
-    token = args.token;
-  } else if (!usingUrlOverride && peer) {
-    token = getPeerOutbound(peer).token || null;
-  }
-
   return {
-    peerName: usingUrlOverride ? null : peer ? peerName : args.peer || null,
-    baseUrl: validateOutboundUrl(baseUrl),
+    peerName,
+    baseUrl: validateOutboundUrl(peer.url),
     rpcPath: rpcPath.startsWith("/") ? rpcPath : `/${rpcPath}`,
     cardPath: cardPath.startsWith("/") ? cardPath : `/${cardPath}`,
-    token,
+    token: getPeerOutbound(peer).token || null,
     timeoutMs,
-    urlOverride: usingUrlOverride,
   };
 }
 
 // ---------- Outbound A2A JSON-RPC 工具邏輯 ----------
 
-async function fetchWithTimeout(url, options, timeoutMs) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+function truncateRawForModel(raw) {
+  if (raw === undefined || raw === null) return raw;
   try {
-    return await fetch(url, { ...options, signal: controller.signal });
-  } catch (err) {
-    if (err && err.name === "AbortError") {
-      throw new Error(`請求逾時（${timeoutMs} ms）：${url}`);
-    }
-    throw err;
-  } finally {
-    clearTimeout(timer);
+    const serialized = JSON.stringify(raw);
+    if (serialized.length <= MAX_RAW_RETURN_BYTES) return raw;
+    return { truncated: true, originalBytes: serialized.length, note: "原始回應過大，已省略以避免撐爆上下文" };
+  } catch {
+    return { truncated: true };
   }
 }
 
 async function callJsonRpc(target, method, params) {
   const endpoint = joinUrl(target.baseUrl, target.rpcPath);
-  await assertOutboundUrlAllowed(endpoint);
   const headers = {
     "Content-Type": "application/json",
     Accept: "application/json",
@@ -772,17 +835,19 @@ async function callJsonRpc(target, method, params) {
   const requestId = crypto.randomUUID();
   const payload = { jsonrpc: "2.0", id: requestId, method, params };
 
-  const resp = await fetchWithTimeout(
-    endpoint,
-    { method: "POST", headers, body: JSON.stringify(payload), redirect: "manual" },
-    target.timeoutMs
-  );
+  const resp = await safeHttpRequest(endpoint, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(payload),
+    timeoutMs: target.timeoutMs,
+    maxBytes: MAX_OUTBOUND_RPC_BYTES,
+  });
 
   if (resp.status >= 300 && resp.status < 400) {
     throw new Error(`基於安全考量，拒絕跟隨遠端重導向 HTTP ${resp.status} (${endpoint})`);
   }
 
-  const rawText = await resp.text();
+  const rawText = resp.text;
   let json = null;
   try {
     json = JSON.parse(rawText);
@@ -971,6 +1036,7 @@ function buildSetupApiPayload() {
     },
     urls,
     securityWarnings: buildSecurityWarnings(config),
+    backupFiles: listMigrationBackups().map((b) => ({ name: b.name, size: b.size, mtime: b.mtime })),
     snippets: buildOpenClawSnippets(config, true),
   };
 }
@@ -1058,30 +1124,29 @@ const ID_INPUT_RE = /^[A-Za-z0-9._:@-]{1,128}$/;
  */
 async function handleInboundRpc(req, res) {
   const remoteIp = req.socket.remoteAddress || "unknown";
-  if (isAuthRateLimited(remoteIp)) {
-    req.resume();
-    sendJson(
-      res,
-      429,
-      {
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: -32029, message: "Too Many Requests: 認證失敗次數過多，請稍後再試" },
-      },
-      { "Retry-After": "60" }
-    );
-    return;
-  }
-
   const config = loadConfig();
   const authHeader = req.headers.authorization || "";
   const match = /^Bearer\s+(.+)$/i.exec(authHeader);
   const suppliedToken = match ? match[1].trim() : "";
 
+  // 先驗證 Token；NAT 友善限流僅阻擋無效認證請求，不因合法請求重置失敗計數，也不誤鎖同 IP 合法 Peer
   const auth = authenticateInboundToken(suppliedToken, config, remoteIp);
   if (!auth.ok) {
-    recordAuthFailure(remoteIp);
     req.resume();
+    if (isAuthRateLimited(remoteIp)) {
+      sendJson(
+        res,
+        429,
+        {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32029, message: "Too Many Requests: 認證失敗次數過多，請稍後再試" },
+        },
+        { "Retry-After": "60" }
+      );
+      return;
+    }
+    recordAuthFailure(remoteIp);
     if (auth.reason === "cidr") {
       sendJson(res, 403, {
         jsonrpc: "2.0",
@@ -1097,7 +1162,6 @@ async function handleInboundRpc(req, res) {
     });
     return;
   }
-  clearAuthFailures(remoteIp);
   const peer = config.peers[auth.peerName] || {};
 
   let rpc;
@@ -1187,7 +1251,7 @@ async function handleInboundRpc(req, res) {
     let rejection = null;
     let task = null;
 
-    mutateInboxStore((store) => {
+    await mutateInboxStore((store) => {
       if (taskIdInput && store.tasks.some((t) => t.id === taskIdInput)) {
         rejection = { status: 200, code: -32602, message: `任務 ID 已存在：${taskIdInput}` };
         return;
@@ -1275,7 +1339,7 @@ async function handleInboundRpc(req, res) {
 
   if (method === "CancelTask" || method === "tasks/cancel") {
     const taskId = params.id;
-    const canceled = mutateInboxStore((store) => {
+    const canceled = await mutateInboxStore((store) => {
       const idx = store.tasks.findIndex((t) => t.id === taskId);
       if (idx === -1 || store.tasks[idx].fromPeer !== auth.peerName) return null;
       store.tasks[idx].state = "TASK_STATE_CANCELED";
@@ -1309,7 +1373,12 @@ async function handleInboundRpc(req, res) {
 }
 
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
-const JSON_BODY_API_PATHS = new Set(["/api/setup", "/api/peers", "/api/generate-token"]);
+const JSON_BODY_API_PATHS = new Set([
+  "/api/setup",
+  "/api/peers",
+  "/api/generate-token",
+  "/api/cleanup-backups",
+]);
 
 function safeDecodeURIComponent(value) {
   try {
@@ -1346,20 +1415,40 @@ async function handleHttpRequest(req, res) {
   const pathname = urlObj.pathname;
   const remoteIp = req.socket.remoteAddress || "";
   const isLoopback = isLoopbackAddress(remoteIp);
+  const hasProxyHeaders = hasProxyForwardingHeaders(req.headers);
+  const isDirectLoopback = isLoopback && !hasProxyHeaders;
   const effectivePort = serverState.listening && serverState.listenPort ? serverState.listenPort : null;
 
-  // 全域來源 IP 白名單：非 loopback 來源必須落在 inbound.allowedCidrs 內（所有端點皆適用）
-  if (!isLoopback) {
+  // Fail-Closed 來源 IP 白名單（所有非本機直連流量皆適用，含反向代理轉發來源）
+  if (!isDirectLoopback) {
     const allowed = loadConfig().inbound.allowedCidrs || [];
-    if (allowed.length > 0 && !ipInCidrs(remoteIp, allowed)) {
+    if (allowed.length === 0) {
       req.resume();
-      sendJson(res, 403, { error: "Forbidden: 來源 IP 不在允許的內網 / VPN 白名單內" });
+      sendJson(res, 403, { error: "Forbidden: 尚未設定來源 IP 白名單（Fail-Closed）" });
       return;
+    }
+    const checkIps = [];
+    if (!isLoopback) checkIps.push(remoteIp);
+    if (hasProxyHeaders) {
+      const extracted = extractForwardedClientIps(req.headers);
+      if (extracted.invalid || extracted.ips.length === 0) {
+        req.resume();
+        sendJson(res, 403, { error: "Forbidden: 無法驗證反向代理轉發來源 IP（Fail-Closed）" });
+        return;
+      }
+      checkIps.push(...extracted.ips);
+    }
+    for (const ip of checkIps) {
+      if (!isLanOrVpnIp(ip) || !ipInCidrs(ip, allowed)) {
+        req.resume();
+        sendJson(res, 403, { error: "Forbidden: 來源 IP 不在允許的內網 / VPN 白名單內" });
+        return;
+      }
     }
   }
 
-  // 本機瀏覽器開啟根路徑時，自動導向 /setup 管理控制台（同步驗證 Host 防 DNS Rebinding）
-  if (req.method === "GET" && pathname === "/" && isLoopback && isAllowedLocalHostHeader(req, effectivePort)) {
+  // 本機瀏覽器直連根路徑時，自動導向 /setup 管理控制台（同步驗證 Host 防 DNS Rebinding）
+  if (req.method === "GET" && pathname === "/" && isDirectLoopback && isAllowedLocalHostHeader(req, effectivePort)) {
     res.writeHead(302, {
       Location: "/setup",
       "Cache-Control": "no-store",
@@ -1370,10 +1459,10 @@ async function handleHttpRequest(req, res) {
     return;
   }
 
-  // 健康檢查：遠端僅回傳最小資訊，本機額外提供狀態細節
+  // 健康檢查：僅本機直連回傳狀態細節，遠端或經代理轉發僅回傳最小資訊
   if (req.method === "GET" && pathname === "/health") {
     const payload = { ok: true, name: "antigravity-a2a", version: PLUGIN_VERSION };
-    if (isLoopback) {
+    if (isDirectLoopback) {
       const config = loadConfig();
       const urls = getInboundUrls(config);
       Object.assign(payload, {
@@ -1428,17 +1517,22 @@ async function handleHttpRequest(req, res) {
     return;
   }
 
-  // 本機設定頁與管理 API（僅限 loopback IP 存取）
+  // 本機設定頁與管理 API（僅限本機直連 loopback IP，嚴禁透過反向代理存取）
   const isLocalApiPath =
     pathname === "/setup" ||
     pathname === "/api/setup" ||
     pathname === "/api/generate-token" ||
     pathname === "/api/generate-peer-token" ||
+    pathname === "/api/cleanup-backups" ||
     pathname === "/api/inbox" ||
     pathname === "/api/peers" ||
     pathname.startsWith("/api/peers/");
 
   if (isLocalApiPath) {
+    if (hasProxyHeaders) {
+      sendJson(res, 403, { error: "Forbidden: 偵測到代理轉發標頭，管理介面禁止透過反向代理存取" });
+      return;
+    }
     if (!isLoopback) {
       sendJson(res, 403, { error: "Forbidden: 設定介面僅限本機（127.0.0.1 / ::1）存取" });
       return;
@@ -1449,15 +1543,16 @@ async function handleHttpRequest(req, res) {
     }
 
     if (req.method === "GET" && pathname === "/setup") {
+      const cspNonce = crypto.randomBytes(16).toString("base64");
       res.writeHead(200, {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
         "X-Frame-Options": "DENY",
         "X-Content-Type-Options": "nosniff",
         "Referrer-Policy": "no-referrer",
-        "Content-Security-Policy": SETUP_CSP,
+        "Content-Security-Policy": buildSetupCsp(cspNonce),
       });
-      res.end(renderSetupHtml(SETUP_CSRF_TOKEN));
+      res.end(renderSetupHtml(SETUP_CSRF_TOKEN, cspNonce));
       return;
     }
 
@@ -1503,8 +1598,22 @@ async function handleHttpRequest(req, res) {
       }
       config.peers[peerName].inboundToken = generateSecureToken();
       config.peers[peerName].inboundTokenEnv = "";
-      saveConfig(config);
+      await saveConfig(config);
       sendJson(res, 200, buildSetupApiPayload());
+      return;
+    }
+
+    // 清除遷移備份檔與損毀快照檔
+    if (req.method === "POST" && pathname === "/api/cleanup-backups") {
+      const backups = listMigrationBackups();
+      const removed = [];
+      for (const item of backups) {
+        try {
+          await fs.promises.unlink(item.fullPath);
+          removed.push(item.name);
+        } catch {}
+      }
+      sendJson(res, 200, { ...buildSetupApiPayload(), removedBackups: removed });
       return;
     }
 
@@ -1575,7 +1684,7 @@ async function handleHttpRequest(req, res) {
 
       if (body.allowedCidrs !== undefined) {
         try {
-          peer.allowedCidrs = normalizeCidrListStrict(body.allowedCidrs);
+          peer.allowedCidrs = validatePrivateAllowlistCidrs(body.allowedCidrs, { allowEmpty: true });
         } catch (err) {
           sendJson(res, 400, { error: err.message });
           return;
@@ -1597,7 +1706,7 @@ async function handleHttpRequest(req, res) {
       if (body.setDefault === true || !config.defaultPeer || !config.peers[config.defaultPeer]) {
         config.defaultPeer = name;
       }
-      saveConfig(config);
+      await saveConfig(config);
       sendJson(res, 200, buildSetupApiPayload());
       return;
     }
@@ -1645,7 +1754,7 @@ async function handleHttpRequest(req, res) {
       if (config.defaultPeer === peerName) {
         config.defaultPeer = Object.keys(config.peers)[0] || "";
       }
-      saveConfig(config);
+      await saveConfig(config);
       sendJson(res, 200, buildSetupApiPayload());
       return;
     }
@@ -1661,10 +1770,15 @@ async function handleHttpRequest(req, res) {
       }
       if (typeof body.inboundHost === "string" && body.inboundHost.trim().length > 0) {
         const host = body.inboundHost.trim();
-        if (host !== "localhost" && !normalizeIp(host)) {
-          return fail("inboundHost 必須為 IP 位址（例如 VPN / 內網介面 IP）或 localhost");
+        if (host === "localhost") {
+          config.inbound.host = "localhost";
+        } else {
+          const normHost = normalizeIp(host);
+          if (!normHost) {
+            return fail("inboundHost 必須為 IP 位址（例如 VPN / 內網介面 IP）或 localhost");
+          }
+          config.inbound.host = normHost.address;
         }
-        config.inbound.host = host;
       }
       if (body.inboundPort !== undefined && body.inboundPort !== "") {
         const portNum = Number(body.inboundPort);
@@ -1694,7 +1808,9 @@ async function handleHttpRequest(req, res) {
       }
       if (body.allowedCidrs !== undefined) {
         try {
-          config.inbound.allowedCidrs = normalizeCidrListStrict(body.allowedCidrs);
+          config.inbound.allowedCidrs = validatePrivateAllowlistCidrs(body.allowedCidrs, {
+            allowEmpty: false,
+          });
         } catch (err) {
           return fail(err.message);
         }
@@ -1726,15 +1842,30 @@ async function handleHttpRequest(req, res) {
         if (typeof ar.enabled === "boolean") config.autoReply.enabled = ar.enabled;
         if (typeof ar.workspace === "string") config.autoReply.workspace = ar.workspace.trim();
         if (typeof ar.model === "string") config.autoReply.model = ar.model.trim().slice(0, 200);
-        if (typeof ar.effort === "string") config.autoReply.effort = ar.effort.trim();
-        if (typeof ar.mode === "string") config.autoReply.mode = ar.mode.trim();
+        if (typeof ar.effort === "string") {
+          const eff = ar.effort.trim();
+          if (!ALLOWED_EFFORTS.has(eff)) {
+            return fail("autoReply.effort 必須為 low / medium / high / xhigh 或空字串");
+          }
+          config.autoReply.effort = eff;
+        }
+        if (typeof ar.mode === "string") {
+          const modeVal = ar.mode.trim();
+          if (!ALLOWED_MODES.has(modeVal)) {
+            return fail("autoReply.mode 必須為 auto / default / accept-edits / plan");
+          }
+          config.autoReply.mode = modeVal;
+        }
         if (typeof ar.sandbox === "boolean") config.autoReply.sandbox = ar.sandbox;
         if (typeof ar.continueContext === "boolean") {
           config.autoReply.continueContext = ar.continueContext;
         }
         if (ar.timeoutSec !== undefined && ar.timeoutSec !== "") {
           const sec = Number(ar.timeoutSec);
-          if (Number.isFinite(sec) && sec > 0) config.autoReply.timeoutSec = Math.round(sec);
+          if (!Number.isInteger(sec) || sec < 5 || sec > 600) {
+            return fail("autoReply.timeoutSec 必須為 5～600 的整數");
+          }
+          config.autoReply.timeoutSec = sec;
         }
         if (ar.maxConcurrency !== undefined && ar.maxConcurrency !== "") {
           const n = Number(ar.maxConcurrency);
@@ -1743,7 +1874,7 @@ async function handleHttpRequest(req, res) {
         }
       }
 
-      saveConfig(config);
+      await saveConfig(config);
       sendJson(res, 200, buildSetupApiPayload());
       return;
     }
@@ -1866,9 +1997,27 @@ async function handleListPeers() {
   };
 }
 
+function sanitizeAgentCard(card) {
+  if (!card || typeof card !== "object") return {};
+  const skills = Array.isArray(card.skills)
+    ? card.skills.slice(0, 50).map((s) => ({
+        id: s && typeof s.id === "string" ? s.id.slice(0, 128) : null,
+        name: s && typeof s.name === "string" ? s.name.slice(0, 200) : null,
+        description: s && typeof s.description === "string" ? s.description.slice(0, 500) : "",
+        tags: s && Array.isArray(s.tags) ? s.tags.slice(0, 20).map((t) => String(t).slice(0, 64)) : [],
+      }))
+    : [];
+  return {
+    name: typeof card.name === "string" ? card.name.slice(0, 200) : null,
+    description: typeof card.description === "string" ? card.description.slice(0, 1000) : "",
+    url: typeof card.url === "string" ? card.url.slice(0, 512) : null,
+    version: typeof card.version === "string" ? card.version.slice(0, 64) : null,
+    skills,
+  };
+}
+
 async function handleDiscover(args) {
   const target = resolveTarget(args);
-  await assertOutboundUrlAllowed(target.baseUrl);
 
   const candidates = [target.cardPath];
   if (target.cardPath !== LEGACY_CARD_PATH) {
@@ -1882,8 +2031,16 @@ async function handleDiscover(args) {
     const url = joinUrl(target.baseUrl, candidatePath);
     let resp;
     try {
-      resp = await fetchWithTimeout(url, { method: "GET", headers, redirect: "manual" }, target.timeoutMs);
+      resp = await safeHttpRequest(url, {
+        method: "GET",
+        headers,
+        timeoutMs: target.timeoutMs,
+        maxBytes: MAX_AGENT_CARD_BYTES,
+      });
     } catch (err) {
+      if (err && err.code === "RESPONSE_TOO_LARGE") {
+        throw err;
+      }
       lastError = err;
       continue;
     }
@@ -1895,7 +2052,7 @@ async function handleDiscover(args) {
       continue;
     }
 
-    const rawText = await resp.text();
+    const rawText = resp.text;
     if (!resp.ok) {
       lastError = new Error(`HTTP ${resp.status} (${url}): ${rawText.slice(0, 500)}`);
       continue;
@@ -1909,26 +2066,12 @@ async function handleDiscover(args) {
       continue;
     }
 
-    const skills = Array.isArray(card.skills)
-      ? card.skills.map((s) => ({
-          id: s.id || null,
-          name: s.name || null,
-          description: s.description || "",
-          tags: Array.isArray(s.tags) ? s.tags : [],
-        }))
-      : [];
-
+    const summary = sanitizeAgentCard(card);
     return {
       peer: target.peerName,
       cardUrl: url,
-      summary: {
-        name: card.name || null,
-        description: card.description || "",
-        url: card.url || null,
-        version: card.version || null,
-        skills,
-      },
-      agentCard: card,
+      summary,
+      agentCard: summary,
     };
   }
 
@@ -1989,7 +2132,7 @@ async function handleSendMessage(args) {
     const parsed = parseA2AResult(res.result);
     const elapsedMs = Date.now() - startedAt;
 
-    recordOutboundEntry({
+    await recordOutboundEntry({
       id: parsed.taskId || `out-${crypto.randomUUID().slice(0, 12)}`,
       peer: target.peerName || target.baseUrl,
       text: args.text,
@@ -2012,11 +2155,11 @@ async function handleSendMessage(args) {
       state: parsed.state,
       text: parsed.text,
       texts: parsed.texts,
-      raw: parsed.raw,
+      raw: truncateRawForModel(parsed.raw),
     };
   } catch (err) {
     const safeErr = sanitizeError(err, target.token);
-    recordOutboundEntry({
+    await recordOutboundEntry({
       id: `out-err-${crypto.randomUUID().slice(0, 10)}`,
       peer: target.peerName || target.baseUrl,
       text: args.text,
@@ -2056,7 +2199,7 @@ async function handleGetTask(args) {
       state: parsed.state,
       text: parsed.text,
       texts: parsed.texts,
-      raw: parsed.raw,
+      raw: truncateRawForModel(parsed.raw),
     };
   } catch (err) {
     throw new Error(sanitizeError(err, target.token));
@@ -2082,7 +2225,7 @@ async function handleCancelTask(args) {
       taskId: parsed.taskId || args.task_id,
       contextId: parsed.contextId,
       state: parsed.state,
-      raw: parsed.raw,
+      raw: truncateRawForModel(parsed.raw),
     };
   } catch (err) {
     throw new Error(sanitizeError(err, target.token));
@@ -2204,7 +2347,7 @@ async function handleConfigurePeer(args) {
     config.defaultPeer = peerName;
   }
 
-  saveConfig(config);
+  await saveConfig(config);
 
   const saved = loadConfig();
   const urls = getInboundUrls(saved);
@@ -2233,7 +2376,7 @@ async function handleGenerateToken(args = {}) {
   const hadEnv = Boolean(config.peers[peerName].inboundTokenEnv);
   config.peers[peerName].inboundToken = newToken;
   config.peers[peerName].inboundTokenEnv = "";
-  saveConfig(config);
+  await saveConfig(config);
 
   const urls = getInboundUrls(config);
   return {
@@ -2337,9 +2480,15 @@ async function handleInboxWait(args = {}) {
       resolve();
     };
     newTaskWaiters.add(finish);
-    const poll = setInterval(() => {
-      if (findWorking().length > 0) finish();
-    }, 250);
+    const poll = setInterval(async () => {
+      if (done) return;
+      try {
+        const raw = await fs.promises.readFile(INBOX_PATH, "utf8");
+        const parsed = JSON.parse(raw);
+        const tasks = parsed && Array.isArray(parsed.tasks) ? parsed.tasks : [];
+        if (tasks.some((t) => t.state === "TASK_STATE_WORKING")) finish();
+      } catch {}
+    }, 1000);
     const timer = setTimeout(finish, timeoutMs);
   });
 
@@ -2357,7 +2506,7 @@ async function handleInboxReply(args = {}) {
 
   const taskId = args.task_id.trim();
   const state = args.state === "failed" ? "TASK_STATE_FAILED" : "TASK_STATE_COMPLETED";
-  const updated = mutateInboxStore((store) => {
+  const updated = await mutateInboxStore((store) => {
     const idx = store.tasks.findIndex((t) => t.id === taskId);
     if (idx === -1) return null;
     Object.assign(store.tasks[idx], {
@@ -2400,16 +2549,24 @@ function buildDashboardSnapshot() {
   }));
 
   const hygiene = analyzeTokenHygiene(config);
-  const sharedNames = new Set([...hygiene.duplicateInbound.flat(), ...hygiene.sameInOut]);
-  const peers = Object.entries(config.peers || {}).map(([name, p]) => ({
-    name,
-    isDefault: name === config.defaultPeer,
-    url: p.url || "",
-    rpcPath: p.rpcPath || DEFAULT_RPC_PATH,
-    cardPath: p.cardPath || DEFAULT_CARD_PATH,
-    tokenMode: sharedNames.has(name) ? "shared" : "independent",
-    description: p.description || "",
-  }));
+  const dupNames = new Set(hygiene.duplicateInbound.flat());
+  const sameNames = new Set(hygiene.sameInOut);
+  const missNames = new Set(hygiene.missingInbound);
+  const peers = Object.entries(config.peers || {}).map(([name, p]) => {
+    let tokenMode = "independent";
+    if (dupNames.has(name)) tokenMode = "duplicate";
+    else if (sameNames.has(name)) tokenMode = "same_in_out";
+    else if (missNames.has(name)) tokenMode = "missing_inbound";
+    return {
+      name,
+      isDefault: name === config.defaultPeer,
+      url: p.url || "",
+      rpcPath: p.rpcPath || DEFAULT_RPC_PATH,
+      cardPath: p.cardPath || DEFAULT_CARD_PATH,
+      tokenMode,
+      description: p.description || "",
+    };
+  });
 
   const inboundMessages = (store.tasks || []).map((t) => ({
     id: t.id,
@@ -2575,19 +2732,17 @@ function readDashboardHtml() {
 const TOOLS = [
   {
     name: "a2a_list_peers",
-    description: "列出目前已設定的 A2A peers、共用 Token 狀態與本機 Port/設定頁資訊（不含 Token 明文）。",
+    description: "列出目前已設定的 A2A peers、獨立收發 Token 狀態、來源白名單與安全警示（不含 Token 明文）。",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
   {
     name: "a2a_discover",
     description:
-      "探索遠端 A2A 代理的 Agent Card（/.well-known/agent-card.json，404 時 fallback /.well-known/agent.json）。",
+      "探索已註冊 A2A Peer 的 Agent Card（/.well-known/agent-card.json，404 時 fallback /.well-known/agent.json）。",
     inputSchema: {
       type: "object",
       properties: {
-        peer: { type: "string", description: "peers.json 中的 peer 名稱（省略則使用預設 peer）。" },
-        url: { type: "string", description: "直接指定遠端基底 URL。" },
-        card_path: { type: "string", description: "自訂 Agent Card 路徑。" },
+        peer: { type: "string", description: "peers.json 中的 peer 名稱（省略則使用預設 peer）。", maxLength: 64 },
         timeout_ms: { type: "number", description: "逾時毫秒數（預設 30000）。" },
       },
       additionalProperties: false,
@@ -2596,19 +2751,16 @@ const TOOLS = [
   {
     name: "a2a_send_message",
     description:
-      "透過 A2A v1.0 SendMessage 發送任務給 OpenClaw（遠端回 -32601 時自動 fallback 至 v0.3 message/send）。",
+      "透過 A2A v1.0 SendMessage 發送任務給已註冊的 Peer（遠端回 -32601 時自動 fallback 至 v0.3 message/send）。",
     inputSchema: {
       type: "object",
       properties: {
-        peer: { type: "string", description: "目標 peer 名稱。" },
+        peer: { type: "string", description: "目標 peer 名稱。", maxLength: 64 },
         text: { type: "string", description: "要傳送的任務內容。" },
-        context_id: { type: "string", description: "選填：對話脈絡 ID。" },
-        task_id: { type: "string", description: "選填：既有任務 ID。" },
+        context_id: { type: "string", description: "選填：對話脈絡 ID。", maxLength: 128 },
+        task_id: { type: "string", description: "選填：既有任務 ID。", maxLength: 128 },
         return_immediately: { type: "boolean", description: "若為 true 則非同步立即回傳 taskId。" },
         timeout_ms: { type: "number", description: "逾時毫秒數。" },
-        url: { type: "string", description: "覆寫遠端基底 URL（使用時不會附帶任何已儲存的 Token，需自行傳入 token）。" },
-        rpc_path: { type: "string", description: "覆寫 JSON-RPC 路徑。" },
-        token: { type: "string", description: "暫時覆寫 Bearer Token（不寫入設定檔）。" },
       },
       required: ["text"],
       additionalProperties: false,
@@ -2616,17 +2768,14 @@ const TOOLS = [
   },
   {
     name: "a2a_get_task",
-    description: "查詢遠端 A2A 任務狀態與產出內容（GetTask，fallback tasks/get）。",
+    description: "查詢已註冊 Peer 的遠端 A2A 任務狀態與產出內容（GetTask，fallback tasks/get）。",
     inputSchema: {
       type: "object",
       properties: {
-        peer: { type: "string", description: "目標 peer 名稱。" },
-        task_id: { type: "string", description: "任務 ID。" },
+        peer: { type: "string", description: "目標 peer 名稱。", maxLength: 64 },
+        task_id: { type: "string", description: "任務 ID。", maxLength: 128 },
         history_length: { type: "number", description: "帶回歷史訊息筆數上限。" },
         timeout_ms: { type: "number", description: "逾時毫秒數。" },
-        url: { type: "string", description: "覆寫遠端基底 URL（使用時不會附帶任何已儲存的 Token，需自行傳入 token）。" },
-        rpc_path: { type: "string", description: "覆寫 JSON-RPC 路徑。" },
-        token: { type: "string", description: "暫時覆寫 Bearer Token。" },
       },
       required: ["task_id"],
       additionalProperties: false,
@@ -2634,16 +2783,13 @@ const TOOLS = [
   },
   {
     name: "a2a_cancel_task",
-    description: "取消遠端執行中的 A2A 任務（CancelTask，fallback tasks/cancel）。",
+    description: "取消已註冊 Peer 上執行中的 A2A 任務（CancelTask，fallback tasks/cancel）。",
     inputSchema: {
       type: "object",
       properties: {
-        peer: { type: "string", description: "目標 peer 名稱。" },
-        task_id: { type: "string", description: "任務 ID。" },
+        peer: { type: "string", description: "目標 peer 名稱。", maxLength: 64 },
+        task_id: { type: "string", description: "任務 ID。", maxLength: 128 },
         timeout_ms: { type: "number", description: "逾時毫秒數。" },
-        url: { type: "string", description: "覆寫遠端基底 URL（使用時不會附帶任何已儲存的 Token，需自行傳入 token）。" },
-        rpc_path: { type: "string", description: "覆寫 JSON-RPC 路徑。" },
-        token: { type: "string", description: "暫時覆寫 Bearer Token。" },
       },
       required: ["task_id"],
       additionalProperties: false,
@@ -2711,7 +2857,7 @@ const TOOLS = [
   },
   {
     name: "a2a_inbox_list",
-    description: "列出 OpenClaw 透過 A2A 傳入本機收件匣的任務。",
+    description: "列出遠端代理透過 A2A 傳入本機收件匣的任務。",
     inputSchema: {
       type: "object",
       properties: {
@@ -2723,7 +2869,7 @@ const TOOLS = [
   },
   {
     name: "a2a_inbox_wait",
-    description: "長輪詢等待 OpenClaw 透過 A2A 傳入新任務。",
+    description: "長輪詢等待遠端代理透過 A2A 傳入新任務。",
     inputSchema: {
       type: "object",
       properties: {
@@ -2734,7 +2880,7 @@ const TOOLS = [
   },
   {
     name: "a2a_inbox_reply",
-    description: "回覆收件匣中的 OpenClaw A2A 任務（立即喚醒同步請求或更新非同步任務狀態）。",
+    description: "回覆收件匣中的 A2A 任務（立即喚醒同步請求或更新非同步任務狀態）。",
     inputSchema: {
       type: "object",
       properties: {

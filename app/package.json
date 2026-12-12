@@ -1,15 +1,15 @@
 {
   "name": "antigravity-a2a-dashboard",
-  "version": "1.4.0",
+  "version": "1.6.0",
   "private": true,
   "type": "module",
   "scripts": {
     "build": "node build.mjs"
   },
   "dependencies": {
-    "@modelcontextprotocol/ext-apps": "latest"
+    "@modelcontextprotocol/ext-apps": "2.0.4"
   },
   "devDependencies": {
-    "esbuild": "latest"
+    "esbuild": "0.28.2"
   }
 }

@@ -1,10 +1,11 @@
 /**
- * AGY A2A 共用安全工具模組
+ * AGY A2A 共用安全工具模組（v1.6.0）
  *
- * - IP / CIDR 解析與比對（Inbound 來源白名單、內網判斷）
- * - Outbound URL SSRF 防護（協定、Metadata 位址、DNS 解析後位址檢查）
+ * - IP / CIDR 解析與比對（Inbound 來源白名單、內網 / VPN 判斷）
+ * - 反向代理轉發標頭偵測與來源 IP 提取（Fail-Closed）
+ * - Outbound URL SSRF 防護（僅限內網 / VPN、零 TOCTOU 連線層 DNS 綁定、串流大小上限）
  * - MCP 工具參數 schema 驗證
- * - 原子寫檔與跨程序檔案鎖
+ * - 同步與非同步原子寫檔 / 跨程序檔案鎖
  * - 滑動視窗速率限制器
  * - 網路曝露分析（監聽介面、公網 IP、白名單範圍）
  */
@@ -12,6 +13,8 @@
 import fs from "node:fs";
 import net from "node:net";
 import dns from "node:dns";
+import http from "node:http";
+import https from "node:https";
 import path from "node:path";
 import crypto from "node:crypto";
 
@@ -26,6 +29,19 @@ export const DEFAULT_ALLOWED_CIDRS = Object.freeze([
 
 const LOOPBACK_CIDRS = Object.freeze(["127.0.0.0/8", "::1/128"]);
 const LINK_LOCAL_CIDRS = Object.freeze(["169.254.0.0/16", "fe80::/10"]);
+
+// 反向代理常見轉發標頭（偵測到此類標頭時，禁止存取 /setup 與 /api/*，並對轉發來源套用白名單）
+export const PROXY_FORWARDING_HEADERS = Object.freeze([
+  "forwarded",
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-forwarded-proto",
+  "x-forwarded-port",
+  "x-real-ip",
+  "via",
+  "cf-connecting-ip",
+  "true-client-ip",
+]);
 
 // Outbound 一律封鎖：未指定位址、Link-local（含雲端 Metadata）、多播、保留位址與已知 Metadata IP
 export const BLOCKED_OUTBOUND_CIDRS = Object.freeze([
@@ -169,6 +185,17 @@ export function isLoopbackIp(ip) {
 }
 
 /**
+ * 嚴格判斷是否為私有區域網路或 VPN（RFC1918 / Tailscale CGNAT / IPv6 ULA），
+ * 不包含 loopback、link-local 與已知 Metadata IP（100.100.100.200）。
+ */
+export function isLanOrVpnIp(ip) {
+  const norm = normalizeIp(ip);
+  if (!norm) return false;
+  if (ipInCidrs(norm.address, BLOCKED_OUTBOUND_CIDRS)) return false;
+  return ipInCidrs(norm.address, DEFAULT_ALLOWED_CIDRS);
+}
+
+/**
  * 是否為內網 / VPN / Loopback / Link-local 位址（非公網）。
  */
 export function isPrivateNetworkIp(ip) {
@@ -176,10 +203,116 @@ export function isPrivateNetworkIp(ip) {
 }
 
 /**
+ * 驗證私有來源 IP 白名單（Fail-Closed）：
+ * - 全域白名單不可為空
+ * - 不允許加入任何非內網 / VPN 或範圍過大的網段
+ */
+export function validatePrivateAllowlistCidrs(list, { allowEmpty = false } = {}) {
+  const cidrs = normalizeCidrListStrict(list);
+  if (!allowEmpty && cidrs.length === 0) {
+    throw new Error("來源 IP 白名單不可為空（基於安全考量，必須至少指定一個內網或 VPN 網段）");
+  }
+  const broad = [];
+  for (const c of cidrs) {
+    const p = parseCidr(c);
+    const minPrefix = p.family === 4 ? 8 : 7;
+    if (p.prefix < minPrefix || !isLanOrVpnIp(p.address)) {
+      broad.push(c);
+    }
+  }
+  if (broad.length > 0) {
+    throw new Error(`來源白名單僅允許私有內網或 VPN 網段，已拒絕：${broad.join(", ")}`);
+  }
+  return cidrs;
+}
+
+/**
+ * 偵測 HTTP 請求是否帶有反向代理轉發標頭。
+ */
+export function hasProxyForwardingHeaders(headers = {}) {
+  if (!headers || typeof headers !== "object") return false;
+  for (const name of PROXY_FORWARDING_HEADERS) {
+    const v = headers[name];
+    if (v !== undefined && String(v).trim() !== "") return true;
+  }
+  return false;
+}
+
+/**
+ * 自反向代理標頭提取用戶端來源 IP（供 Fail-Closed 白名單檢查）。
+ * 回傳 { ips: string[], invalid: boolean }。
+ */
+export function extractForwardedClientIps(headers = {}) {
+  const ips = [];
+  let sawAny = false;
+  let invalid = false;
+
+  const pushCandidate = (raw) => {
+    let token = String(raw || "").trim();
+    if (!token) return;
+    if (token.startsWith('"') && token.endsWith('"')) token = token.slice(1, -1);
+    if (token.startsWith("[")) {
+      const end = token.indexOf("]");
+      if (end !== -1) token = token.slice(1, end);
+    } else if (/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(token)) {
+      token = token.slice(0, token.lastIndexOf(":"));
+    }
+    const norm = normalizeIp(token);
+    if (norm) ips.push(norm.address);
+    else invalid = true;
+  };
+
+  for (const hdr of ["x-forwarded-for", "x-real-ip", "cf-connecting-ip", "true-client-ip"]) {
+    const raw = headers[hdr];
+    if (raw === undefined || String(raw).trim() === "") continue;
+    sawAny = true;
+    for (const part of String(raw).split(",")) pushCandidate(part);
+  }
+
+  const forwarded = headers.forwarded;
+  if (forwarded !== undefined && String(forwarded).trim() !== "") {
+    sawAny = true;
+    for (const entry of String(forwarded).split(",")) {
+      const m = /(?:^|;)\s*for\s*=\s*("?\[?[^;\s",]+\]?[^;\s",]*"?)/i.exec(entry);
+      if (m && m[1]) pushCandidate(m[1]);
+      else invalid = true;
+    }
+  }
+
+  if (sawAny && ips.length === 0) invalid = true;
+  return { ips, invalid };
+}
+
+/**
+ * 判斷 Outbound IP 是否允許連線：
+ * - BLOCKED_OUTBOUND_CIDRS（Metadata / Link-local / Multicast / 未指定位址）一律拒絕
+ * - 私有內網 / VPN 位址一律允許
+ * - Loopback 預設拒絕（除非顯式設定 allowLoopback 或 AGY_A2A_ALLOW_LOOPBACK_OUTBOUND=1）
+ * - 公網 IP 預設拒絕（除非顯式設定 allowPublic 或 AGY_A2A_ALLOW_PUBLIC_OUTBOUND=1）
+ */
+export function isAllowedOutboundIp(ip, options = {}) {
+  const allowLoopback =
+    options.allowLoopback !== undefined
+      ? Boolean(options.allowLoopback)
+      : process.env.AGY_A2A_ALLOW_LOOPBACK_OUTBOUND === "1";
+  const allowPublic =
+    options.allowPublic !== undefined
+      ? Boolean(options.allowPublic)
+      : process.env.AGY_A2A_ALLOW_PUBLIC_OUTBOUND === "1";
+
+  const norm = normalizeIp(ip);
+  if (!norm) return false;
+  if (ipInCidrs(norm.address, BLOCKED_OUTBOUND_CIDRS)) return false;
+  if (isLoopbackIp(norm.address)) return allowLoopback;
+  if (isLanOrVpnIp(norm.address)) return true;
+  return allowPublic;
+}
+
+/**
  * 同步檢查 Outbound URL（協定、內嵌帳密、Metadata 主機名稱與 IP 位址）。
  * 回傳正規化後（去除結尾斜線）的 URL 字串。
  */
-export function checkOutboundUrlSyntax(rawUrl) {
+export function checkOutboundUrlSyntax(rawUrl, options = {}) {
   let parsed;
   try {
     parsed = new URL(String(rawUrl ?? "").trim());
@@ -197,18 +330,21 @@ export function checkOutboundUrlSyntax(rawUrl) {
     throw new Error(`基於安全考量，禁止連線至雲端 Metadata 主機：${host}`);
   }
   const norm = normalizeIp(host);
-  if (norm && ipInCidrs(norm.address, BLOCKED_OUTBOUND_CIDRS)) {
-    throw new Error(`基於安全考量，禁止連線至受封鎖位址：${norm.address}`);
+  if (norm && !isAllowedOutboundIp(norm.address, options)) {
+    throw new Error(
+      `基於安全考量，Outbound 僅允許內網 / VPN 位址，已封鎖：${norm.address}`
+    );
   }
   return parsed.toString().replace(/\/+$/, "");
 }
 
 /**
  * 非同步完整檢查 Outbound URL：除語法檢查外，主機名稱會先經 DNS 解析，
- * 任一解析結果落在封鎖範圍即拒絕（防止網域名稱指向 Metadata 位址）。
+ * 任一解析結果不在允許範圍即拒絕。
  */
-export async function assertOutboundUrlAllowed(rawUrl, { lookup = dns.promises.lookup } = {}) {
-  const normalized = checkOutboundUrlSyntax(rawUrl);
+export async function assertOutboundUrlAllowed(rawUrl, options = {}) {
+  const lookup = options.lookup || dns.promises.lookup;
+  const normalized = checkOutboundUrlSyntax(rawUrl, options);
   const host = new URL(normalized).hostname.replace(/^\[|\]$/g, "");
   if (normalizeIp(host)) return normalized;
 
@@ -219,13 +355,148 @@ export async function assertOutboundUrlAllowed(rawUrl, { lookup = dns.promises.l
     throw new Error(`無法解析主機名稱 ${host}：${err && (err.code || err.message)}`);
   }
   const list = Array.isArray(addresses) ? addresses : [addresses];
+  if (list.length === 0) {
+    throw new Error(`無法解析主機名稱 ${host}：查無位址`);
+  }
   for (const entry of list) {
     const addr = entry && typeof entry === "object" ? entry.address : entry;
-    if (addr && ipInCidrs(addr, BLOCKED_OUTBOUND_CIDRS)) {
+    if (!addr || !isAllowedOutboundIp(addr, options)) {
       throw new Error(`基於安全考量，主機 ${host} 解析至受封鎖位址 ${addr}`);
     }
   }
   return normalized;
+}
+
+/**
+ * 零 TOCTOU 安全 HTTP/HTTPS 請求：
+ * - 使用自訂 lookup callback 在建立 socket 前於同一次 DNS 解析完成 IP 白名單檢查
+ * - agent: false 避免重用過期 Keep-Alive 連線
+ * - 不跟隨任何 3xx 重導向
+ * - 串流累計回應位元組，超過 maxBytes 立即中斷連線
+ */
+export function safeHttpRequest(
+  rawUrl,
+  {
+    method = "GET",
+    headers = {},
+    body = null,
+    timeoutMs = 30000,
+    maxBytes = 512 * 1024,
+    allowLoopback,
+    allowPublic,
+    lookupFn = dns.lookup,
+  } = {}
+) {
+  const policyOpts = { allowLoopback, allowPublic };
+  const normalized = checkOutboundUrlSyntax(rawUrl, policyOpts);
+  const parsedUrl = new URL(normalized);
+  const isHttps = parsedUrl.protocol === "https:";
+  const transport = isHttps ? https : http;
+
+  const reqHeaders = { ...headers };
+  let bodyBuf = null;
+  if (body !== null && body !== undefined) {
+    bodyBuf = Buffer.isBuffer(body) ? body : Buffer.from(String(body), "utf8");
+    if (reqHeaders["Content-Length"] === undefined && reqHeaders["content-length"] === undefined) {
+      reqHeaders["Content-Length"] = String(bodyBuf.length);
+    }
+  }
+
+  const guardedLookup = (hostname, opts, cb) => {
+    const hostNorm = normalizeIp(hostname);
+    if (hostNorm) {
+      if (!isAllowedOutboundIp(hostNorm.address, policyOpts)) {
+        cb(new Error(`基於安全考量，Outbound 僅允許內網 / VPN 位址，已封鎖：${hostNorm.address}`));
+        return;
+      }
+      if (opts && opts.all) cb(null, [{ address: hostNorm.address, family: hostNorm.family }]);
+      else cb(null, hostNorm.address, hostNorm.family);
+      return;
+    }
+
+    lookupFn(hostname, { all: true, verbatim: true }, (err, results) => {
+      if (err) {
+        cb(err);
+        return;
+      }
+      const list = Array.isArray(results) ? results : [results];
+      if (list.length === 0) {
+        cb(new Error(`無法解析主機名稱 ${hostname}：查無位址`));
+        return;
+      }
+      const validated = [];
+      for (const entry of list) {
+        const addr = entry && typeof entry === "object" ? entry.address : entry;
+        const norm = normalizeIp(addr);
+        if (!norm || !isAllowedOutboundIp(norm.address, policyOpts)) {
+          cb(new Error(`基於安全考量，主機 ${hostname} 解析至受封鎖位址 ${addr}`));
+          return;
+        }
+        validated.push({ address: norm.address, family: norm.family });
+      }
+      if (opts && opts.all) cb(null, validated);
+      else cb(null, validated[0].address, validated[0].family);
+    });
+  };
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(value);
+    };
+
+    const req = transport.request(
+      parsedUrl,
+      {
+        method,
+        headers: reqHeaders,
+        agent: false,
+        lookup: guardedLookup,
+      },
+      (res) => {
+        const chunks = [];
+        let total = 0;
+        res.on("data", (chunk) => {
+          total += chunk.length;
+          if (total > maxBytes) {
+            const tooLarge = new Error(
+              `遠端回應過大（超過 ${Math.round(maxBytes / 1024)}KB）：${parsedUrl.origin}${parsedUrl.pathname}`
+            );
+            tooLarge.code = "RESPONSE_TOO_LARGE";
+            req.destroy(tooLarge);
+            finish(tooLarge);
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on("end", () => {
+          const status = res.statusCode || 0;
+          finish(null, {
+            status,
+            ok: status >= 200 && status < 300,
+            headers: res.headers || {},
+            text: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+        res.on("error", (err) => finish(err));
+      }
+    );
+
+    const timer = setTimeout(() => {
+      const abortErr = new Error(`請求逾時（${timeoutMs} ms）：${parsedUrl.origin}${parsedUrl.pathname}`);
+      abortErr.name = "AbortError";
+      req.destroy(abortErr);
+      finish(abortErr);
+    }, timeoutMs);
+
+    req.on("error", (err) => finish(err));
+    if (bodyBuf) req.write(bodyBuf);
+    req.end();
+  });
 }
 
 /**
@@ -294,9 +565,12 @@ export function sleepSync(ms) {
   Atomics.wait(sleepBuffer, 0, 0, Math.max(0, ms));
 }
 
+function sleepAsync(ms) {
+  return new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
+}
+
 /**
- * 原子寫檔：先寫入同目錄暫存檔再 rename，避免寫到一半當機造成 JSON 損毀。
- * 於支援平台將權限設為 0o600。
+ * 原子寫檔（同步版，僅供啟動期遷移與 CLI 使用）。
  */
 export function atomicWriteFileSync(filePath, content, { mode = 0o600 } = {}) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -317,7 +591,6 @@ export function atomicWriteFileSync(filePath, content, { mode = 0o600 } = {}) {
   }
 
   if (lastErr) {
-    // 最後手段：Windows 防毒或其他程序短暫鎖定目標檔時直接覆寫
     try {
       fs.writeFileSync(filePath, content, { encoding: "utf8", mode });
     } finally {
@@ -330,10 +603,44 @@ export function atomicWriteFileSync(filePath, content, { mode = 0o600 } = {}) {
   }
 }
 
+/**
+ * 原子寫檔（非同步版，絕不阻塞事件迴圈）。
+ */
+export async function atomicWriteFile(filePath, content, { mode = 0o600 } = {}) {
+  await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  await fs.promises.writeFile(tmpPath, content, { encoding: "utf8", mode });
+
+  let lastErr = null;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    try {
+      await fs.promises.rename(tmpPath, filePath);
+      lastErr = null;
+      break;
+    } catch (err) {
+      lastErr = err;
+      if (!err || !["EPERM", "EBUSY", "EACCES"].includes(err.code)) break;
+      await sleepAsync(25 * (attempt + 1));
+    }
+  }
+
+  if (lastErr) {
+    try {
+      await fs.promises.writeFile(filePath, content, { encoding: "utf8", mode });
+    } finally {
+      try { await fs.promises.unlink(tmpPath); } catch {}
+    }
+  }
+
+  if (process.platform !== "win32") {
+    try { await fs.promises.chmod(filePath, mode); } catch {}
+  }
+}
+
 const heldLocks = new Map();
 
 /**
- * 跨程序檔案鎖（同步、可重入）：以 <檔名>.lock 搭配 O_EXCL 建立，逾時自動清除過期鎖。
+ * 跨程序檔案鎖（同步、可重入，僅供啟動期遷移與 CLI 使用）。
  */
 export function withFileLockSync(filePath, fn, { timeoutMs = 5000, staleMs = 15000 } = {}) {
   const lockPath = `${path.resolve(filePath)}.lock`;
@@ -378,6 +685,56 @@ export function withFileLockSync(filePath, fn, { timeoutMs = 5000, staleMs = 150
     try { fs.closeSync(fd); } catch {}
     try { fs.unlinkSync(lockPath); } catch {}
   }
+}
+
+const asyncQueues = new Map();
+
+/**
+ * 非同步跨程序檔案鎖（程序內 Promise FIFO 佇列 + 跨程序 O_EXCL 非同步退避，絕不使用 Atomics.wait）。
+ */
+export function withFileLock(filePath, fn, { timeoutMs = 5000, staleMs = 15000 } = {}) {
+  const lockPath = `${path.resolve(filePath)}.lock`;
+  const prev = asyncQueues.get(lockPath) || Promise.resolve();
+
+  const run = prev
+    .catch(() => {})
+    .then(async () => {
+      await fs.promises.mkdir(path.dirname(lockPath), { recursive: true });
+      const start = Date.now();
+      let handle = null;
+      while (!handle) {
+        try {
+          handle = await fs.promises.open(lockPath, "wx", 0o600);
+          try { await handle.writeFile(String(process.pid), "utf8"); } catch {}
+        } catch (err) {
+          if (!err || err.code !== "EEXIST") throw err;
+          try {
+            const st = await fs.promises.stat(lockPath);
+            if (Date.now() - st.mtimeMs > staleMs) {
+              await fs.promises.unlink(lockPath);
+              continue;
+            }
+          } catch {}
+          if (Date.now() - start > timeoutMs) {
+            throw new Error(`取得檔案鎖逾時：${path.basename(filePath)}`);
+          }
+          await sleepAsync(20);
+        }
+      }
+
+      try {
+        return await fn();
+      } finally {
+        try { await handle.close(); } catch {}
+        try { await fs.promises.unlink(lockPath); } catch {}
+      }
+    });
+
+  asyncQueues.set(lockPath, run);
+  run.finally(() => {
+    if (asyncQueues.get(lockPath) === run) asyncQueues.delete(lockPath);
+  });
+  return run;
 }
 
 /**
@@ -483,13 +840,13 @@ export function analyzeNetworkExposure({ host, allowedCidrs = [], interfaces = {
     warnings.push({
       level: "critical",
       code: "NO_SOURCE_ALLOWLIST",
-      message: "未設定來源 IP 白名單（inbound.allowedCidrs），任何可連線的來源皆可嘗試存取",
+      message: "未設定來源 IP 白名單（inbound.allowedCidrs），非本機連線將被 Fail-Closed 拒絕",
     });
   } else {
     const broad = allowedCidrs.filter((c) => {
       try {
         const p = parseCidr(c);
-        return p.prefix < (p.family === 4 ? 8 : 7) || !isPrivateNetworkIp(p.address);
+        return p.prefix < (p.family === 4 ? 8 : 7) || !isLanOrVpnIp(p.address);
       } catch {
         return true;
       }

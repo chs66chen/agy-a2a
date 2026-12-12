@@ -1,7 +1,7 @@
 {
   "name": "agy-a2a",
   "displayName": "AGY A2A",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "透過標準 Agent-to-Agent (A2A v1.0) 協定實現 Antigravity 與 OpenClaw、Hermes 等多代理雙向通訊，內建輔助側邊欄即時看板、Inbound HTTP Server（Port 9999）、agy ACP 常駐自動即時回覆與本機 Web 管理控制台。建議僅在 VPN 或受信任內網環境內使用。",
   "suggestedPrompts": [
     "開啟 A2A 輔助側邊欄看板檢視連線狀態與對話紀錄",

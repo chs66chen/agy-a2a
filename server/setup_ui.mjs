@@ -1,17 +1,18 @@
 /**
- * AGY A2A 本機 Web 管理控制台（HTML 產生器 v1.5.0）
+ * AGY A2A 本機 Web 管理控制台（HTML 產生器 v1.6.0）
  *
- * 僅供本機 loopback（127.0.0.1 / ::1）存取，並由伺服器強制驗證 Host / Origin / CSRF Token：
+ * 僅供本機直連 loopback（127.0.0.1 / ::1，禁止反向代理存取），並驗證 Host / Origin / CSRF Token 與 CSP nonce：
  * 1. 本機 A2A Port 與所有可用網路位址（VPN / 區網）
- * 2. 安全狀態警示、來源 IP 白名單與流量限制
+ * 2. 安全狀態警示、來源 IP 白名單（Fail-Closed）、流量限制與遷移備份檔清理
  * 3. 多 Peer 連線管理：每個 Peer 獨立的 Inbound / Outbound Token、來源白名單、頻率上限
  * 4. 本機 Inbound 與 agy ACP 自動即時回覆設定（agyPath 唯讀）
  * 5. 即時同步的對端設定範本
  * 6. 含來源識別（fromPeer）的 Inbound 收件匣紀錄
  */
 
-export function renderSetupHtml(csrfToken = "") {
+export function renderSetupHtml(csrfToken = "", cspNonce = "") {
   const safeCsrfLiteral = JSON.stringify(String(csrfToken || "")).replace(/</g, "\\u003c");
+  const safeNonce = String(cspNonce || "").replace(/[^A-Za-z0-9+/=_-]/g, "");
   return `<!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
@@ -267,7 +268,7 @@ export function renderSetupHtml(csrfToken = "") {
     <h2>2. 安全狀態、來源 IP 白名單與流量限制</h2>
     <ul class="warn-list" id="securityWarnings"><li class="warn-item info">載入中...</li></ul>
     <div class="subpanel">
-      <label for="allowedCidrs">全域來源 IP 白名單（CIDR，以逗號分隔；loopback 一律允許；留空 = 不限制，強烈不建議）</label>
+      <label for="allowedCidrs">全域來源 IP 白名單（CIDR，以逗號分隔；不可為空，僅允許私有內網 / VPN 網段；本機直連一律允許）</label>
       <input id="allowedCidrs" type="text" placeholder="10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, fc00::/7" />
       <div class="grid-2" style="margin-top:12px">
         <div>
@@ -286,6 +287,15 @@ export function renderSetupHtml(csrfToken = "") {
       <div class="row" style="margin-top:12px">
         <button class="primary" data-action="save-security">儲存白名單與流量限制</button>
         <span class="hint" style="margin:0">白名單立即生效；非白名單來源的所有請求（含 /health）一律回傳 403。</span>
+      </div>
+    </div>
+    <div class="subpanel" id="backupBox" style="display:none">
+      <div class="row" style="justify-content:space-between">
+        <div>
+          <strong style="font-size:13px;color:var(--warn)">偵測到舊版遷移備份檔（內含明文 Token）</strong>
+          <div class="hint" id="backupListText" style="margin:4px 0 0"></div>
+        </div>
+        <button class="danger sm" data-action="cleanup-backups">一鍵清除備份檔</button>
       </div>
     </div>
   </section>
@@ -505,7 +515,7 @@ export function renderSetupHtml(csrfToken = "") {
 
 <div id="toast" class="toast"></div>
 
-<script>
+<script nonce="${safeNonce}">
 const SETUP_CSRF_TOKEN = ${safeCsrfLiteral};
 let currentData = null;
 
@@ -758,6 +768,16 @@ function renderData(data) {
   }
 
   renderWarnings(data.securityWarnings || []);
+  const backupBox = document.getElementById("backupBox");
+  const backupFiles = Array.isArray(data.backupFiles) ? data.backupFiles : [];
+  if (backupFiles.length > 0) {
+    backupBox.style.display = "block";
+    document.getElementById("backupListText").textContent =
+      "檔案：" + backupFiles.map((b) => b.name + " (" + b.size + " bytes)").join("、") +
+      " — 確認升級正常運作後即可刪除。";
+  } else {
+    backupBox.style.display = "none";
+  }
   setVal("allowedCidrs", (data.inbound?.allowedCidrs || []).join(", "));
   setVal("maxPendingTasks", data.inbound?.maxPendingTasks ?? 20);
   setVal("maxMessageChars", data.inbound?.maxMessageChars ?? 32768);
@@ -800,6 +820,17 @@ async function loadSetup() {
   const res = await apiFetch("/api/setup");
   if (!res.ok) throw new Error("無法載入設定");
   renderData(await res.json());
+}
+
+async function cleanupBackups() {
+  if (!confirm("確定要永久刪除所有舊版遷移備份檔（*.bak-* / *.corrupt-*）嗎？")) return;
+  try {
+    const data = await postJson("/api/cleanup-backups", {});
+    renderData(data);
+    showToast("已清除 " + ((data.removedBackups || []).length) + " 個備份檔");
+  } catch (err) {
+    showToast(err.message, true);
+  }
 }
 
 async function saveSecurity() {
@@ -890,6 +921,7 @@ document.addEventListener("click", (e) => {
     else if (action === "gen-inbound") generateInboundIntoInput();
     else if (action === "save-peer") savePeer();
     else if (action === "save-security") saveSecurity();
+    else if (action === "cleanup-backups") cleanupBackups();
     else if (action === "save-settings") saveSettings();
     else if (action === "reload-inbox") loadInbox();
     return;

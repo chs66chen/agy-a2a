@@ -2,7 +2,7 @@
 
 **Language / 語言**: [繁體中文](INSTALL.md) | English | [Back to README](../README.en.md)
 
-This guide covers installing, upgrading, configuring, verifying, and connecting **AGY A2A** (Bidirectional Multi-Agent A2A Plugin for Antigravity, v1.5.0) on **Windows**, **macOS**, and **Linux**.
+This guide covers installing, upgrading, configuring, verifying, and connecting **AGY A2A** (Bidirectional Multi-Agent A2A Plugin for Antigravity, v1.6.0) on **Windows**, **macOS**, and **Linux**.
 
 > [!CAUTION]
 > **CRITICAL WARNING: MUST BE USED ONLY INSIDE A TRUSTED PRIVATE LAN OR ENCRYPTED VPN!**
@@ -272,14 +272,16 @@ curl http://127.0.0.1:9999/health
 curl http://127.0.0.1:9999/.well-known/agent-card.json
 ```
 
-Run the full end-to-end, security, and migration test suite (35 cases):
+> If you place a reverse proxy (such as Caddy or Nginx) in front of AGY A2A for HTTPS, **forward only `/a2a/v1` and `/.well-known/agent-card.json`**. Never proxy `/`, `/setup`, or `/api/*` (the server also blocks management endpoints whenever proxy forwarding headers are present).
+
+Run the full end-to-end, security, and migration test suite (42 cases):
 
 ```bash
 cd ~/.gemini/config/plugins/agy-a2a
 node server/test_a2a_mcp.mjs
 ```
 
-On Windows PowerShell, use `$env:USERPROFILE\.gemini\config\plugins\agy-a2a` instead. A healthy installation passes all 35 tests and exits with code `0`.
+On Windows PowerShell, use `$env:USERPROFILE\.gemini\config\plugins\agy-a2a` instead. A healthy installation passes all 42 tests and exits with code `0`.
 
 ---
 

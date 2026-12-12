@@ -24,6 +24,7 @@ import { fileURLToPath } from "node:url";
 import {
   DEFAULT_ALLOWED_CIDRS,
   sanitizeCidrList,
+  normalizeIp,
   atomicWriteFileSync,
   withFileLockSync,
 } from "./security.mjs";
@@ -106,12 +107,16 @@ export function normalizeConfigV2(input) {
 
   const defaultPeer = str(raw.defaultPeer);
 
+  const rawHost = str(inb.host).trim() || "0.0.0.0";
+  const hostNorm = normalizeIp(rawHost);
+  const normalizedHost = hostNorm ? hostNorm.address : rawHost;
+
   return {
     schemaVersion: CONFIG_SCHEMA_VERSION,
     defaultPeer: defaultPeer && peers[defaultPeer] ? defaultPeer : Object.keys(peers)[0] || defaultPeer || "",
     inbound: {
       enabled: inb.enabled !== false,
-      host: str(inb.host).trim() || "0.0.0.0",
+      host: normalizedHost,
       port: posInt(inb.port, 9999, 65535),
       advertisedUrl: str(inb.advertisedUrl).trim().replace(/\/+$/, ""),
       agentName: str(inb.agentName).trim() || "Antigravity",
