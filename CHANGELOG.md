@@ -8,6 +8,27 @@
 
 ---
 
+## [v1.10.0] - 2026-12-13
+
+> [!IMPORTANT]
+> **升級注意（Upgrade Notes）**
+> - **H2（`auto` 模式確認）**：既有 `peers.json` 若啟用 `autoReply` 且為 `mode: "auto"`，升級後執行期會**先降級為唯讀 `plan`**，直到於 `/setup` 確認儲存（寫入 `autoModeAcknowledged: true`）或設定環境變數 `AGY_A2A_ACK_AUTO_MODE=1`。
+> - **M10（不再預設回傳原文）**：`a2a_inbox_list`、`a2a_inbox_wait`、`a2a_send_message`、`a2a_get_task` 預設移除原始 `text`、`texts`、`raw`、`history[].text`，僅提供 nonce 包裹的 `untrustedText` / `untrustedHistory` 與 `textLength`；舊整合可暫以 `AGY_A2A_EXPOSE_RAW_PEER_TEXT=1` 過渡。
+> - **M8 / N5（損毀不覆寫）**：`peers.json` 持續損毀時**不再覆寫原檔**，改以 `peers.json.lkg`（`0o600`）續服或回 `503`（可設 `AGY_A2A_CORRUPT_POLICY=503` 一律 fail-closed）。
+> - **N20（自訂金鑰下限）**：自訂 `AGY_A2A_SETUP_KEY` 下限提高至 **32 字元**，不足時忽略並改用 192-bit 隨機金鑰。
+> - **N21（自訂工作區驗證）**：`autoReply.workspace` 須通過 `realpath` 與受保護路徑檢查（不合規將 fail-closed 拒絕）。
+
+### 安全性與可靠性（套用 `v1.9.1` 複審 Patch 系列 0001–0006）
+- **N20 恢復合法金鑰永不被解鎖限流封鎖**：`/api/setup-unlock` 改回先以常數時間比對金鑰，合法金鑰永遠回 `200` 並重置計數；僅未通過比對的錯誤嘗試計入 429 限流並記錄一次 stderr 稽核訊息；自訂 `AGY_A2A_SETUP_KEY` 下限提高至 `32` 字元。
+- **測試衛生與環境變數覆寫**：`test_a2a_mcp.mjs` 全程使用拋棄式 `HOME`/`USERPROFILE` 沙盒，避免在真實家目錄建立 `~/.agy-a2a`；新增 `AGY_A2A_WORKSPACE_ROOT` 覆寫預設工作區根目錄。
+- **M10 移除對模型可見的原始 Peer 文字**：新增 `rawPeerTextExposed()` 與 `peerReplyFields()`，預設只回傳 `untrustedText`、`untrustedTexts`、`untrustedHistory` 與 `textLength`（保留過渡旗標 `AGY_A2A_EXPOSE_RAW_PEER_TEXT=1`）。
+- **N21 自訂 `autoReply.workspace` 驗證（含 Windows 修正）**：新增 `AgyAcpClient.validateUserWorkspace()`（`realpathSync`、非根目錄、非家目錄、拒絕與設定/外掛/收件匣目錄及 `.ssh`/`.gemini` 等敏感路徑重疊）；針對 Windows 補上**大小寫不敏感比較**，並改為精準封鎖 `AppData\Roaming`、`AppData\Local\agy`、`Google`、`Microsoft`、`Programs` 以避免誤擋 `%TEMP%`（`AppData\Local\Temp`）。
+- **M8 / N5 持續損毀改採 LKG / 503，絕不覆寫原檔**：成功載入時保存 `peers.json.lkg`（`0o600`），持續損毀時備份依 SHA-256 去重（`peers.json.corrupt-<8hex>`）、降級期間拒絕寫入（`mutateConfig` 拋錯）、無 LKG 或設 `AGY_A2A_CORRUPT_POLICY=503` 時對外回 `503`（`-32050`）；`.gitignore` 新增 `*.lkg`。
+- **H2 既有 `auto` 模式明確確認**：新增 `autoReply.autoModeAcknowledged`（預設 `false`）；未確認的 `mode: "auto"` 執行期降為 `plan` 並顯示 `AUTO_MODE_DOWNGRADED`；`/setup` 儲存 `auto` 時需跳出雙語確認對話框並帶 `confirmAutoMode: true`，預設顯示改為 `plan`。
+- **測試**：測試套件擴充至 **73 項**（全面啟用 `--unhandled-rejections=strict`，涵蓋 `M10`、`N21`、`M8 LKG/503`、`H2 auto` 確認與 Windows 大小寫測試），雙語環境與 Windows 本機全數通過。
+
+---
+
 ## [v1.9.1] - 2026-12-12
 
 ### 複審退步與殘餘修復（N13–N19）

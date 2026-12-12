@@ -62,7 +62,7 @@ agy-a2a/
 │   ├── acp_client.mjs        # 常駐 agy acp stdio Client
 │   ├── setup_ui.mjs          # 本機 Web 管理控制台 HTML 產生器
 │   ├── dashboard.html        # 打包後的自包含 MCP App 看板頁面
-│   └── test_a2a_mcp.mjs      # 69 項端到端、安全防護、遷移與多語系測試套件
+│   └── test_a2a_mcp.mjs      # 73 項端到端、安全防護、遷移與多語系測試套件
 └── app/                      # MCP App 看板前端原始碼與打包工具
     ├── package.json
     ├── build.mjs
@@ -210,7 +210,7 @@ v1.5.0 起設定檔升級為 **schema v2**：取消全域共用 Token，改為�
 
 ## 測試與重新打包看板
 
-### 執行端到端、安全防護與遷移測試（69 項）
+### 執行端到端、安全防護與遷移測試（73 項）
 
 ```bash
 node server/test_a2a_mcp.mjs

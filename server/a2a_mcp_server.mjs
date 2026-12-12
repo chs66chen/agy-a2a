@@ -56,7 +56,7 @@ const IS_DAEMON = process.argv.includes("--daemon");
 // ACP 子程序模式：由常駐 agy acp 載入時不啟動 Inbound、不執行遷移，且不提供任何 MCP 工具
 const IS_ACP_CHILD =
   process.env.OPENCLAW_A2A_INBOUND_DISABLED === "1" || process.env.AGY_A2A_ACP_CHILD === "1";
-const PLUGIN_VERSION = "1.9.1";
+const PLUGIN_VERSION = "1.10.0";
 
 // 設定檔與收件匣檔案路徑（可由環境變數覆寫，方便測試與多環境部署）
 const CONFIG_PATH = process.env.OPENCLAW_A2A_CONFIG
@@ -82,10 +82,17 @@ const DASHBOARD_URI = "ui://antigravity-a2a/dashboard.html";
 const DASHBOARD_HTML_PATH = path.join(PLUGIN_ROOT, "server", "dashboard.html");
 const SETUP_CSRF_TOKEN = crypto.randomBytes(24).toString("hex");
 const SETUP_KEY_PATH = `${CONFIG_PATH}.setup-key`;
-const SETUP_ACCESS_KEY =
-  process.env.AGY_A2A_SETUP_KEY && process.env.AGY_A2A_SETUP_KEY.trim().length >= 16
-    ? process.env.AGY_A2A_SETUP_KEY.trim()
-    : crypto.randomBytes(24).toString("hex");
+const MIN_SETUP_KEY_CHARS = 32;
+const SETUP_ACCESS_KEY = (() => {
+  const custom = (process.env.AGY_A2A_SETUP_KEY || "").trim();
+  if (custom.length >= MIN_SETUP_KEY_CHARS) return custom;
+  if (custom.length > 0) {
+    process.stderr.write(
+      `[agy-a2a][security] AGY_A2A_SETUP_KEY 長度不足 ${MIN_SETUP_KEY_CHARS} 字元，已忽略並改用隨機金鑰\n`
+    );
+  }
+  return crypto.randomBytes(24).toString("hex");
+})();
 const SETUP_SESSION_COOKIE_NAME = "agy_setup_session";
 const SETUP_SESSION_COOKIE_VALUE = crypto.randomBytes(24).toString("hex");
 const MAX_INBOX_TASKS = envInt("AGY_A2A_MAX_INBOX_TASKS", 200);
@@ -114,13 +121,55 @@ function effectiveSourceIpsForSetup(remoteIp) {
   return [norm ? norm.address : "unknown"];
 }
 
+/**
+ * M10：預設不再把遠端 Peer 的原始文字（text / texts / history[].text / raw）回傳給模型，
+ * 只提供經 nonce 標記包裹的 untrustedText。舊版整合若仍需原文，可設定 AGY_A2A_EXPOSE_RAW_PEER_TEXT=1（過渡用，預計下個主版本移除）。
+ */
+function rawPeerTextExposed() {
+  return process.env.AGY_A2A_EXPOSE_RAW_PEER_TEXT === "1";
+}
+
+function wrapUntrusted(peerName, text, loc) {
+  return text ? buildUntrustedPrompt(peerName || "A2A", String(text), loc) : "";
+}
+
 function decorateUntrustedTask(task, loc) {
   if (!task || typeof task !== "object") return task;
-  return {
-    ...task,
+  const { text, history, ...rest } = task;
+  const peer = task.fromPeer || "A2A";
+  const out = {
+    ...rest,
     contentTrust: "untrusted_external_peer",
-    untrustedText: buildUntrustedPrompt(task.fromPeer || "A2A", task.text || "", loc),
+    untrustedText: buildUntrustedPrompt(peer, text || "", loc),
+    textLength: typeof text === "string" ? text.length : 0,
   };
+  if (Array.isArray(history)) {
+    out.untrustedHistory = history.map((h) => ({
+      role: h && h.role,
+      timestamp: h && h.timestamp,
+      untrustedText: wrapUntrusted(peer, h && h.text, loc),
+    }));
+  }
+  if (rawPeerTextExposed()) {
+    out.text = text;
+    if (Array.isArray(history)) out.history = history;
+  }
+  return out;
+}
+
+/** 供 a2a_send_message / a2a_get_task 回傳：去除原始遠端文字欄位，必要時（相容旗標）才附上。 */
+function peerReplyFields(parsed, peerName, loc) {
+  const out = {
+    untrustedText: wrapUntrusted(peerName, parsed.text, loc),
+    untrustedTexts: (Array.isArray(parsed.texts) ? parsed.texts : []).map((t) => wrapUntrusted(peerName, t, loc)),
+    textLength: typeof parsed.text === "string" ? parsed.text.length : 0,
+  };
+  if (rawPeerTextExposed()) {
+    out.text = parsed.text;
+    out.texts = parsed.texts;
+    out.raw = truncateRawForModel(parsed.raw);
+  }
+  return out;
 }
 
 function parseCookies(req) {
@@ -179,6 +228,14 @@ function buildSetupCsp(nonce) {
 
 // loadConfig / loadInboxStore mtime 記憶體快取（避免每次請求重複同步讀檔與跑遷移）
 let configCache = { key: "", config: null };
+// M8/N5：peers.json 持續損毀時不覆寫、保留 last-known-good（LKG）。
+// 損毀 → 以 LKG（記憶體或 peers.json.lkg）繼續服務；無 LKG → Inbound 回 503；絕不以預設值覆蓋使用者檔案。
+const LKG_PATH = `${CONFIG_PATH}.lkg`;
+const CORRUPT_POLICY = process.env.AGY_A2A_CORRUPT_POLICY === "503" ? "503" : "lkg";
+let lastGoodConfig = null;
+let lastGoodHash = "";
+const configHealth = { degraded: false, reason: "", usingLkg: false, backupName: "", since: "", hash: "" };
+let autoModeDowngradeLogged = false;
 let inboxCache = { key: "", store: null };
 
 // 追蹤各來源 IP 的 401 / 403 認證失敗紀錄、管理控制台解鎖失敗紀錄與各 Peer 的請求頻率
@@ -190,8 +247,13 @@ const activeAutoReplyTasks = new Set();
 
 // 常駐 ACP Client 實例（N13：預設工作區置於使用者私有 ~/.agy-a2a/workspaces，且禁止位於設定目錄內）
 const acpClient = new AgyAcpClient({
-  workspaceRoot: path.join(os.homedir(), ".agy-a2a", "workspaces"),
+  // 測試與特殊部署可用 AGY_A2A_WORKSPACE_ROOT 指定根目錄；未設定時沿用使用者私有 ~/.agy-a2a/workspaces
+  workspaceRoot:
+    process.env.AGY_A2A_WORKSPACE_ROOT && process.env.AGY_A2A_WORKSPACE_ROOT.trim()
+      ? path.resolve(process.env.AGY_A2A_WORKSPACE_ROOT.trim())
+      : path.join(os.homedir(), ".agy-a2a", "workspaces"),
   forbiddenAncestors: [path.dirname(CONFIG_PATH)],
+  forbiddenPaths: [PLUGIN_ROOT, path.dirname(INBOX_PATH)],
 });
 
 // 本機 Inbound Server 執行狀態
@@ -506,6 +568,11 @@ function buildSecurityWarnings(config) {
       messages,
     });
   }
+  if (configHealth.degraded) {
+    const params = { backup: configHealth.backupName, usingLkg: configHealth.usingLkg };
+    const messages = formatSecurityWarningPair("CONFIG_CORRUPT_DEGRADED", params);
+    warnings.push({ level: "critical", code: "CONFIG_CORRUPT_DEGRADED", params, message: messages[loc], messages });
+  }
   const backups = listMigrationBackups();
   if (backups.length > 0) {
     const params = { count: backups.length };
@@ -517,6 +584,10 @@ function buildSecurityWarnings(config) {
       message: messages[loc],
       messages,
     });
+  }
+  if (config.autoReply && config.autoReply.autoModeDowngraded) {
+    const messages = formatSecurityWarningPair("AUTO_MODE_DOWNGRADED", {});
+    warnings.push({ level: "critical", code: "AUTO_MODE_DOWNGRADED", params: {}, message: messages[loc], messages });
   }
   if (config.autoReply && config.autoReply.enabled && config.autoReply.mode === "auto") {
     const messages = formatSecurityWarningPair("AUTO_REPLY_AUTO_MODE", {});
@@ -577,24 +648,77 @@ function generateUniqueInboundToken(peers, targetName) {
 }
 
 /**
- * 將損毀的 peers.json 原子備份後重建為合法預設 schema v2 設定（絕不印出原始檔案內容）。
+ * 設定檔讀取成功：清除降級狀態，並在內容變動時更新 last-known-good（記憶體 + peers.json.lkg，0600）。
  */
-function repairCorruptConfigFile(rawText, reason) {
-  const fresh = migrateConfigObject({}).config;
-  const backupPath = `${CONFIG_PATH}.corrupt-${Date.now()}-${crypto.randomBytes(2).toString("hex")}`;
+function isConfigUnavailable() {
+  return configHealth.degraded && (!configHealth.usingLkg || CORRUPT_POLICY === "503");
+}
+
+function noteGoodConfig(rawText, config) {
+  configHealth.degraded = false;
+  configHealth.reason = "";
+  configHealth.usingLkg = false;
+  configHealth.backupName = "";
+  configHealth.since = "";
+  configHealth.hash = "";
+  if (IS_ACP_CHILD) return config;
+  const h = crypto.createHash("sha256").update(rawText, "utf8").digest("hex").slice(0, 16);
+  if (h !== lastGoodHash) {
+    lastGoodHash = h;
+    lastGoodConfig = structuredClone(config);
+    try {
+      atomicWriteFileSync(LKG_PATH, rawText, { mode: 0o600 });
+    } catch (err) {
+      process.stderr.write(`[agy-a2a] 無法更新 last-known-good 備份：${err instanceof Error ? err.message : String(err)}\n`);
+    }
+  }
+  return config;
+}
+
+/**
+ * 取得降級時使用的設定：記憶體 LKG → 磁碟 peers.json.lkg → null。
+ */
+function loadLastGoodConfig() {
+  if (lastGoodConfig) return structuredClone(lastGoodConfig);
   try {
-    atomicWriteFileSync(backupPath, rawText, { mode: 0o600 });
-    atomicWriteFileSync(CONFIG_PATH, `${JSON.stringify(fresh, null, 2)}\n`, { mode: 0o600 });
+    const parsed = JSON.parse(fs.readFileSync(LKG_PATH, "utf8"));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return migrateConfigObject(parsed).config;
+    }
+  } catch {
+    // 無可用 LKG
+  }
+  return null;
+}
+
+/**
+ * M8：peers.json 持續損毀時「不覆寫原檔」。僅依內容雜湊保存一份不重複的備份，切換為降級狀態並回傳 LKG（或預設值）。
+ */
+function handleCorruptConfigFile(rawText, reason) {
+  const hash = crypto.createHash("sha256").update(rawText, "utf8").digest("hex").slice(0, 8);
+  const backupName = `${path.basename(CONFIG_PATH)}.corrupt-${hash}`;
+  const backupPath = path.join(path.dirname(CONFIG_PATH), backupName);
+  try {
+    if (!fs.existsSync(backupPath)) atomicWriteFileSync(backupPath, rawText, { mode: 0o600 });
+  } catch (err) {
+    process.stderr.write(`[agy-a2a] peers.json 損毀備份寫檔失敗（${reason}）：${err instanceof Error ? err.message : String(err)}\n`);
+  }
+  const lkg = loadLastGoodConfig();
+  const changed = configHealth.hash !== hash;
+  configHealth.degraded = true;
+  configHealth.reason = reason;
+  configHealth.usingLkg = Boolean(lkg);
+  configHealth.backupName = backupName;
+  configHealth.hash = hash;
+  if (changed) {
+    configHealth.since = new Date().toISOString();
     configCache = { key: "", config: null };
     process.stderr.write(
-      `[agy-a2a] 偵測到 peers.json 損毀（${reason}），已備份至 ${path.basename(backupPath)} 並重建預設設定\n`
-    );
-  } catch (err) {
-    process.stderr.write(
-      `[agy-a2a] peers.json 損毀復原寫檔失敗（${reason}）：${err instanceof Error ? err.message : String(err)}，將暫以預設設定運作\n`
+      `[agy-a2a] 偵測到 peers.json 損毀（${reason}）：原檔未被覆寫，備份為 ${backupName}；` +
+        (lkg ? "改用 last-known-good 設定繼續運作（請修復 peers.json 或自 peers.json.lkg 還原）\n" : "尚無 last-known-good，Inbound 暫回 503\n")
     );
   }
-  return fresh;
+  return lkg || migrateConfigObject({}).config;
 }
 
 /**
@@ -607,6 +731,7 @@ function loadRawConfig({ throwOnIoError = false, lockHeld = false } = {}) {
     raw = fs.readFileSync(CONFIG_PATH, "utf8");
   } catch (err) {
     if (err && err.code === "ENOENT") {
+      configHealth.degraded = false;
       return migrateConfigObject({}).config;
     }
     if (throwOnIoError) {
@@ -619,6 +744,7 @@ function loadRawConfig({ throwOnIoError = false, lockHeld = false } = {}) {
   }
 
   if (!raw.trim()) {
+    configHealth.degraded = false;
     return migrateConfigObject({}).config;
   }
 
@@ -635,7 +761,7 @@ function loadRawConfig({ throwOnIoError = false, lockHeld = false } = {}) {
     const reason = err instanceof TypeError ? "InvalidRootType" : err instanceof Error ? err.name : "SyntaxError";
     // N14：若本程序已持有非同步檔案鎖，直接備份重建，絕不再呼叫同步鎖造成 5 秒死鎖
     if (lockHeld || isFileLockHeldInProcess(CONFIG_PATH)) {
-      return repairCorruptConfigFile(raw, reason);
+      return handleCorruptConfigFile(raw, reason);
     }
     // N5：在跨程序短逾時檔案鎖內等待 15ms 後重讀一次，避免外部編輯器存檔瞬間觸發誤判備份重建
     try {
@@ -649,23 +775,23 @@ function loadRawConfig({ throwOnIoError = false, lockHeld = false } = {}) {
             if (!retryRaw.trim()) return migrateConfigObject({}).config;
             const retryParsed = JSON.parse(retryRaw);
             if (retryParsed && typeof retryParsed === "object" && !Array.isArray(retryParsed)) {
-              return migrateConfigObject(retryParsed).config;
+              return noteGoodConfig(retryRaw, migrateConfigObject(retryParsed).config);
             }
           } catch (retryErr) {
             if (retryErr && retryErr.code === "ENOENT") {
               return migrateConfigObject({}).config;
             }
           }
-          return repairCorruptConfigFile(retryRaw, reason);
+          return handleCorruptConfigFile(retryRaw, reason);
         },
         { timeoutMs: 250 }
       );
     } catch {
-      return migrateConfigObject({}).config;
+      return loadLastGoodConfig() || migrateConfigObject({}).config;
     }
   }
 
-  return migrateConfigObject(parsed).config;
+  return noteGoodConfig(raw, migrateConfigObject(parsed).config);
 }
 
 /**
@@ -685,7 +811,7 @@ function loadConfig() {
     if (!err || err.code !== "ENOENT") statKey = "";
   }
 
-  const envSig = `${process.env.OPENCLAW_A2A_PORT || ""}|${process.env.OPENCLAW_A2A_AUTO_REPLY || ""}|${process.env.AGY_A2A_REJECT_DUPLICATE_TOKENS || ""}`;
+  const envSig = `${process.env.AGY_A2A_ACK_AUTO_MODE || ""}|${process.env.OPENCLAW_A2A_PORT || ""}|${process.env.OPENCLAW_A2A_AUTO_REPLY || ""}|${process.env.AGY_A2A_REJECT_DUPLICATE_TOKENS || ""}`;
   const fullKey = statKey ? `${statKey}|${envSig}` : "";
   if (fullKey && configCache.key === fullKey && configCache.config) {
     return configCache.config;
@@ -711,6 +837,23 @@ function loadConfig() {
   else if (envRejectDup === "0") config.inbound.rejectDuplicateTokens = false;
   if (!config.autoReply.agyPath) config.autoReply.agyPath = DEFAULT_AGY_PATH;
 
+  // H2：既有設定檔的 auto 模式未經使用者明確確認前，執行期降為唯讀 plan（不改寫檔案）。
+  // 確認方式：/setup 重新選擇 auto 並按確認（寫入 autoModeAcknowledged:true），或無介面部署設 AGY_A2A_ACK_AUTO_MODE=1。
+  config.autoReply.configuredMode = config.autoReply.mode;
+  config.autoReply.autoModeAcknowledged =
+    base.autoReply.autoModeAcknowledged === true || process.env.AGY_A2A_ACK_AUTO_MODE === "1";
+  config.autoReply.autoModeDowngraded = false;
+  if (config.autoReply.mode === "auto" && !config.autoReply.autoModeAcknowledged) {
+    config.autoReply.mode = "plan";
+    config.autoReply.autoModeDowngraded = true;
+    if (!autoModeDowngradeLogged) {
+      autoModeDowngradeLogged = true;
+      process.stderr.write(
+        "[agy-a2a] autoReply.mode=auto 尚未經使用者確認，執行期暫以唯讀 plan 模式運作；請至 /setup 確認，或設定 AGY_A2A_ACK_AUTO_MODE=1\n"
+      );
+    }
+  }
+
   if (fullKey) {
     configCache = { key: fullKey, config };
   }
@@ -731,6 +874,12 @@ async function mutateConfig(mutator) {
   let result;
   await withFileLock(CONFIG_PATH, async () => {
     const rawConfig = loadRawConfig({ throwOnIoError: true, lockHeld: true });
+    if (configHealth.degraded) {
+      // M8：設定檔損毀時拒絕寫入，避免以 LKG/預設值覆蓋使用者尚待修復的檔案
+      throw new Error(
+        `peers.json 損毀，為避免覆蓋已拒絕寫入（peers.json is corrupt; refusing to overwrite）。請修復檔案，或自 ${path.basename(LKG_PATH)} 還原；損毀內容備份於 ${configHealth.backupName}`
+      );
+    }
     result = await mutator(rawConfig);
     if (result === false) return;
     const payload = { ...rawConfig, schemaVersion: 2 };
@@ -1571,6 +1720,9 @@ function buildSetupApiPayload() {
     inbound: config.inbound,
     autoReply: {
       ...config.autoReply,
+      // H2：設定頁顯示「已設定的」模式；實際生效模式見 effectiveMode
+      mode: config.autoReply.configuredMode || config.autoReply.mode,
+      effectiveMode: config.autoReply.mode,
       acpRunning: acpClient.isRunning(),
       activeJobs: acpClient.getActiveJobsCount(),
     },
@@ -1680,6 +1832,16 @@ async function handleInboundRpc(req, res, sourceIps = []) {
   const remoteIp = req.socket.remoteAddress || "unknown";
   const effectiveSourceIps = sourceIps.length > 0 ? sourceIps : [remoteIp];
   const config = loadConfig();
+  if (isConfigUnavailable()) {
+    req.resume();
+    sendJson(
+      res,
+      503,
+      { jsonrpc: "2.0", id: null, error: { code: -32050, message: "Service Unavailable: server configuration is corrupt; owner action required" } },
+      { "Retry-After": "30" }
+    );
+    return;
+  }
   const authHeader = req.headers.authorization || "";
   const match = /^Bearer\s+(.+)$/i.exec(authHeader);
   const suppliedToken = match ? match[1].trim() : "";
@@ -2161,6 +2323,8 @@ async function handleHttpRequest(req, res) {
   // 健康檢查：僅本機直連且 Host 合法時回傳狀態細節，防範 DNS Rebinding 讀取內部狀態
   if (req.method === "GET" && pathname === "/health") {
     const payload = { ok: true, name: "antigravity-a2a", version: PLUGIN_VERSION };
+    loadConfig();
+    if (configHealth.degraded) payload.configDegraded = true;
     if (isDirectLoopback && isAllowedLocalHostHeader(req, effectivePort)) {
       const config = loadConfig();
       const urls = getInboundUrls(config);
@@ -2179,6 +2343,10 @@ async function handleHttpRequest(req, res) {
   // Agent Card（v1.0 與 legacy v0.3 路徑）
   if (req.method === "GET" && (pathname === DEFAULT_CARD_PATH || pathname === LEGACY_CARD_PATH)) {
     const config = loadConfig();
+    if (isConfigUnavailable()) {
+      sendJson(res, 503, { error: "Service Unavailable: server configuration is corrupt" }, { "Retry-After": "30" });
+      return;
+    }
     const urls = getInboundUrls(config);
     sendJson(res, 200, {
       name: config.inbound.agentName,
@@ -2257,12 +2425,9 @@ async function handleHttpRequest(req, res) {
         sendJson(res, 403, { error: "Forbidden: 不允許的跨站 Origin 請求" });
         return;
       }
-      // N16：先檢查限流再比對金鑰，超過門檻立即回 429 而不進行金鑰驗證，真正減緩猜測速率
-      if (setupUnlockLimiter.count("local") >= getAuthRateLimitMax()) {
-        req.resume();
-        sendJson(res, 429, { error: "Too Many Requests: 解鎖失敗次數過多，請稍後再試" }, { "Retry-After": "30" });
-        return;
-      }
+      // N20：先比對金鑰（常數時間），合法金鑰永遠可解鎖並重置計數；只有「未通過比對」的嘗試才計入限流。
+      // 限流只負責：超過門檻後把錯誤嘗試回成 429 並寫一次稽核日誌；猜測成本由 192-bit 金鑰（自訂金鑰至少 32 字元）保證。
+      // 註：經 TCP 轉發的連線在伺服器看來與本機相同（皆為 loopback），無法可靠區分，因此不依來源另設金鑰。
       const body = await readJsonBody(req, res);
       if (!body) return;
       const providedKey = typeof body.key === "string" ? body.key.trim() : "";
@@ -2278,7 +2443,17 @@ async function handleHttpRequest(req, res) {
         );
         return;
       }
-      setupUnlockLimiter.record("local");
+      const failures = setupUnlockLimiter.record("local");
+      const failMax = getAuthRateLimitMax();
+      if (failures === failMax + 1) {
+        process.stderr.write(
+          "[agy-a2a][security] /setup 解鎖連續失敗已超過門檻，後續錯誤嘗試回 429（合法金鑰不受影響）\n"
+        );
+      }
+      if (failures > failMax) {
+        sendJson(res, 429, { error: "Too Many Requests: 解鎖失敗次數過多，請稍後再試" }, { "Retry-After": "30" });
+        return;
+      }
       const loc = resolveLocale(loadConfig().locale);
       sendJson(res, 401, { error: tServer(loc, "errSetupKeyInvalid") });
       return;
@@ -2661,7 +2836,18 @@ async function handleHttpRequest(req, res) {
             }
           }
           if (typeof ar.enabled === "boolean") config.autoReply.enabled = ar.enabled;
-          if (typeof ar.workspace === "string") config.autoReply.workspace = ar.workspace.trim();
+          if (typeof ar.workspace === "string") {
+            const wsReq = ar.workspace.trim();
+            if (wsReq) {
+              try {
+                acpClient.validateUserWorkspace(wsReq);
+              } catch (wsErr) {
+                fail(String(wsErr && wsErr.message ? wsErr.message : wsErr), 400);
+                return false;
+              }
+            }
+            config.autoReply.workspace = wsReq;
+          }
           if (typeof ar.model === "string") config.autoReply.model = ar.model.trim().slice(0, 200);
           if (typeof ar.effort === "string") {
             const eff = ar.effort.trim();
@@ -2677,7 +2863,13 @@ async function handleHttpRequest(req, res) {
               fail(tServer(loc, "errInvalidMode"));
               return false;
             }
+            const alreadyConfirmedAuto = config.autoReply.mode === "auto" && config.autoReply.autoModeAcknowledged === true;
+            if (modeVal === "auto" && !alreadyConfirmedAuto && ar.confirmAutoMode !== true) {
+              fail(tServer(loc, "errAutoModeConfirm"), 400);
+              return false;
+            }
             config.autoReply.mode = modeVal;
+            config.autoReply.autoModeAcknowledged = modeVal === "auto";
           }
           if (typeof ar.sandbox === "boolean") config.autoReply.sandbox = ar.sandbox;
           if (typeof ar.continueContext === "boolean") {
@@ -3062,10 +3254,7 @@ async function handleSendMessage(args) {
       taskId: parsed.taskId,
       contextId: parsed.contextId,
       state: parsed.state,
-      text: parsed.text,
-      untrustedText: parsed.text ? buildUntrustedPrompt(target.peerName || "A2A", parsed.text, loc) : "",
-      texts: parsed.texts,
-      raw: truncateRawForModel(parsed.raw),
+      ...peerReplyFields(parsed, target.peerName, loc),
     };
   } catch (err) {
     const safeErr = sanitizeError(err, target.token);
@@ -3110,10 +3299,7 @@ async function handleGetTask(args) {
       taskId: parsed.taskId || args.task_id,
       contextId: parsed.contextId,
       state: parsed.state,
-      text: parsed.text,
-      untrustedText: parsed.text ? buildUntrustedPrompt(target.peerName || "A2A", parsed.text, loc) : "",
-      texts: parsed.texts,
-      raw: truncateRawForModel(parsed.raw),
+      ...peerReplyFields(parsed, target.peerName, loc),
     };
   } catch (err) {
     throw new Error(sanitizeError(err, target.token));

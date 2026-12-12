@@ -139,6 +139,14 @@ export function formatSecurityWarning(code, params = {}, locale = "zh-TW") {
         ? `Detected ${count} legacy migration backup file(s) containing plaintext tokens. Remove or archive them securely after verifying the upgrade.`
         : `偵測到 ${count} 個舊版遷移備份檔（內含明文 Token），確認升級正常後請於管理控制台清除或妥善封存`;
     }
+    case "CONFIG_CORRUPT_DEGRADED":
+      return isEn
+        ? `peers.json is corrupt and was NOT overwritten (backup: ${p.backup}). ${p.usingLkg ? "Running on the last-known-good config (peers.json.lkg); config changes are refused until you repair the file." : "No last-known-good config exists, so inbound requests return 503 until the file is repaired."}`
+        : `peers.json 損毀，原檔未被覆寫（備份：${p.backup}）。${p.usingLkg ? "目前使用 last-known-good 設定（peers.json.lkg）運作，修復檔案前拒絕任何設定寫入。" : "尚無 last-known-good 設定，修復檔案前 Inbound 請求一律回 503。"}`;
+    case "AUTO_MODE_DOWNGRADED":
+      return isEn
+        ? "autoReply.mode is 'auto' but has never been confirmed, so it is running read-only as 'plan'. Open Setup, re-select 'auto' and confirm to keep autonomous execution (or set AGY_A2A_ACK_AUTO_MODE=1 for headless deployments)."
+        : "設定檔的 autoReply.mode 為 auto，但尚未經你確認，目前已暫時以唯讀 plan 模式運作。若要維持自動執行，請於設定頁重新選擇 auto 並按確認（無介面部署可設定 AGY_A2A_ACK_AUTO_MODE=1）";
     case "AUTO_REPLY_AUTO_MODE":
       return isEn
         ? "Auto-reply is enabled in 'auto' mode; incoming A2A messages may trigger autonomous actions. Consider switching to 'plan' mode or disabling auto-reply."
@@ -187,6 +195,7 @@ export const SERVER_TEXTS = Object.freeze({
     errAgyPathReadonly: "基於安全考量，agyPath 不可透過 Web API 修改，請手動編輯本機 peers.json",
     errInvalidEffort: "autoReply.effort 必須為 low / medium / high / xhigh 或空字串",
     errInvalidMode: "autoReply.mode 必須為 auto / default / accept-edits / plan",
+    errAutoModeConfirm: "選擇 auto 模式需明確確認（confirmAutoMode: true）：對端來訊可能觸發自動執行動作",
     errInvalidTimeoutSec: "autoReply.timeoutSec 必須為 5～600 的整數",
     errInvalidMaxConcurrency: "maxConcurrency 必須為 1～16 的整數",
     errDuplicateInboundToken: ({ otherPeer }) =>
@@ -259,6 +268,7 @@ export const SERVER_TEXTS = Object.freeze({
     errAgyPathReadonly: "For security, agyPath cannot be modified via Web API; edit local peers.json manually",
     errInvalidEffort: "autoReply.effort must be low / medium / high / xhigh or empty string",
     errInvalidMode: "autoReply.mode must be auto / default / accept-edits / plan",
+    errAutoModeConfirm: "Selecting 'auto' mode requires explicit confirmation (confirmAutoMode: true): incoming A2A messages may trigger autonomous actions",
     errInvalidTimeoutSec: "autoReply.timeoutSec must be an integer between 5 and 600",
     errInvalidMaxConcurrency: "maxConcurrency must be an integer between 1 and 16",
     errDuplicateInboundToken: ({ otherPeer }) =>

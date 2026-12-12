@@ -102,6 +102,22 @@ export function buildUntrustedPrompt(fromPeer, text, locale = "zh-TW") {
   );
 }
 
+function safeRealpath(p) {
+  try {
+    return fs.realpathSync(path.resolve(p));
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+/** child 是否等於 or 位於 parent 之內（大小寫敏感度依平台）。 */
+function isInsideOrEqual(parent, child) {
+  const cmpP = process.platform === "win32" || process.platform === "darwin" ? parent.toLowerCase() : parent;
+  const cmpC = process.platform === "win32" || process.platform === "darwin" ? child.toLowerCase() : child;
+  const rel = path.relative(cmpP, cmpC);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
 export class AgyAcpClient {
   constructor(options = {}) {
     this.workspaceRoot =
@@ -110,6 +126,12 @@ export class AgyAcpClient {
         : path.join(os.homedir(), ".agy-a2a", "workspaces");
     this.forbiddenAncestors = Array.isArray(options.forbiddenAncestors)
       ? options.forbiddenAncestors
+          .filter((d) => typeof d === "string" && d.trim())
+          .map((d) => path.resolve(d.trim()))
+      : [];
+    // N21：使用者自訂工作區不可等於/包含/位於這些路徑（設定目錄、外掛目錄、收件匣目錄等）
+    this.forbiddenPaths = Array.isArray(options.forbiddenPaths)
+      ? options.forbiddenPaths
           .filter((d) => typeof d === "string" && d.trim())
           .map((d) => path.resolve(d.trim()))
       : [];
@@ -261,12 +283,70 @@ export class AgyAcpClient {
   }
 
   /**
+   * N21：驗證使用者自訂的 autoReply.workspace。回傳 realpath；不合規則拋出錯誤。
+   * 拒絕：根目錄、家目錄本身、含/位於設定目錄・外掛目錄・收件匣目錄、家目錄內敏感子目錄
+   * （.ssh/.gnupg/.aws/.kube/.docker/.config…）、非本人擁有、全域可寫（無 sticky）、非目錄。
+   */
+  validateUserWorkspace(dir) {
+    let real;
+    try {
+      real = fs.realpathSync(path.resolve(String(dir)));
+    } catch (err) {
+      throw new Error(`自訂工作區無法解析（${err && err.code ? err.code : "ERR"}）：${dir}`);
+    }
+    const st = fs.statSync(real);
+    if (!st.isDirectory()) throw new Error(`自訂工作區不是目錄：${real}`);
+    if (process.platform !== "win32") {
+      if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+        throw new Error(`自訂工作區擁有者非目前使用者：${real}`);
+      }
+      if ((st.mode & 0o002) !== 0 && (st.mode & 0o1000) === 0) {
+        throw new Error(`自訂工作區為全域可寫目錄，基於安全考量拒絕：${real}`);
+      }
+    }
+    const normPath = (p) =>
+      process.platform === "win32" || process.platform === "darwin" ? p.toLowerCase() : p;
+    const home = safeRealpath(os.homedir());
+    if (normPath(real) === normPath(path.parse(real).root)) {
+      throw new Error("自訂工作區不可為檔案系統根目錄");
+    }
+    if (normPath(real) === normPath(home)) {
+      throw new Error("自訂工作區不可為使用者家目錄本身，請指定專案子目錄");
+    }
+    const sensitiveNames = [".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".config", ".netrc", ".antigravity", ".gemini", ".agy-a2a"];
+    const sensitive = sensitiveNames.map((n) => safeRealpath(path.join(home, n)));
+    if (process.platform === "win32") {
+      // Windows 預設 %TEMP% 位於 AppData\Local\Temp，改為精準封鎖敏感子目錄以免誤擋暫存工作區
+      for (const sub of [
+        "AppData\\Roaming",
+        "AppData\\Local\\agy",
+        "AppData\\Local\\Google",
+        "AppData\\Local\\Microsoft",
+        "AppData\\Local\\Programs",
+      ]) {
+        sensitive.push(safeRealpath(path.join(home, sub)));
+      }
+    }
+    // 預設工作區根目錄（~/.agy-a2a/workspaces）內的子目錄視為合法
+    const wsRoot = safeRealpath(path.resolve(this.workspaceRoot));
+    if (isInsideOrEqual(wsRoot, real)) return real;
+    const forbidden = [...this.forbiddenPaths, ...this.forbiddenAncestors].map(safeRealpath).concat(sensitive);
+    for (const f of forbidden) {
+      if (isInsideOrEqual(f, real) || isInsideOrEqual(real, f)) {
+        throw new Error(`自訂工作區與受保護路徑重疊，基於安全考量拒絕：${real}（受保護：${f}）`);
+      }
+    }
+    return real;
+  }
+
+  /**
    * 解析 ACP 子程序工作區：未設定或目錄不存在時使用每使用者私有目錄（並依 Peer 雜湊隔離），
    * 且絕不位於設定目錄內（避免以 ../../peers.json 讀取憑證）或共用的 /tmp。
    */
   _resolveWorkspace(cfg, fromPeer = "") {
-    if (cfg && typeof cfg.workspace === "string" && cfg.workspace.trim() && fs.existsSync(cfg.workspace)) {
-      return cfg.workspace.trim();
+    if (cfg && typeof cfg.workspace === "string" && cfg.workspace.trim() && fs.existsSync(cfg.workspace.trim())) {
+      // N21：使用者自訂工作區必須通過 realpath 驗證，不通過則直接拒絕（不靜默退回預設，避免誤以為生效）
+      return this.validateUserWorkspace(cfg.workspace.trim());
     }
     const resolvedRoot = path.resolve(this.workspaceRoot);
     for (const anc of this.forbiddenAncestors) {

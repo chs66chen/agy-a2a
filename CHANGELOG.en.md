@@ -8,6 +8,27 @@
 
 ---
 
+## [v1.10.0] - 2026-12-13
+
+> [!IMPORTANT]
+> **Upgrade Notes**
+> - **H2 (`auto` mode confirmation)**: Existing `peers.json` configs with `autoReply.enabled: true` and `mode: "auto"` are **downgraded to read-only `plan` at runtime** until confirmed in `/setup` (`autoModeAcknowledged: true`) or via `AGY_A2A_ACK_AUTO_MODE=1`.
+> - **M10 (raw peer text removed by default)**: `a2a_inbox_list`, `a2a_inbox_wait`, `a2a_send_message`, and `a2a_get_task` no longer return raw `text`, `texts`, `raw`, or `history[].text` by default—only nonce-wrapped `untrustedText` / `untrustedHistory` and `textLength`. Set `AGY_A2A_EXPOSE_RAW_PEER_TEXT=1` temporarily for legacy integrations.
+> - **M8 / N5 (no overwrite on corrupt config)**: Persistent corruption in `peers.json` **never overwrites the file**; the server falls back to `peers.json.lkg` (`0o600`) or returns `503` (set `AGY_A2A_CORRUPT_POLICY=503` to force fail-closed `503`).
+> - **N20 (custom key length)**: Minimum `AGY_A2A_SETUP_KEY` length raised to **32 characters** (shorter values are ignored with a warning and replaced with a random 192-bit key).
+> - **N21 (custom workspace validation)**: `autoReply.workspace` must pass `realpath` and protected-path validation (fail-closed).
+
+### Security & Reliability (Verified v1.9.1 Patch Series 0001–0006)
+- **N20 Valid `/setup` key never blocked by unlock rate limit**: `/api/setup-unlock` checks the key in constant time first so valid keys always return `200` and reset failures; only invalid attempts count toward `429` throttling. Custom `AGY_A2A_SETUP_KEY` minimum raised to `32` characters.
+- **Test hygiene & workspace root override**: `test_a2a_mcp.mjs` sandboxes `HOME`/`USERPROFILE` to a temp directory so it never writes to the real `~/.agy-a2a`. Added `AGY_A2A_WORKSPACE_ROOT` env override.
+- **M10 Stop returning raw peer text to LLM**: Returns `untrustedText`, `untrustedTexts`, `untrustedHistory`, and `textLength` by default (compat flag `AGY_A2A_EXPOSE_RAW_PEER_TEXT=1`).
+- **N21 User `autoReply.workspace` validation (with Windows fixes)**: Added `AgyAcpClient.validateUserWorkspace()` (`realpathSync`, rejects root/home/config/plugin/inbox overlaps and sensitive dirs). Added Windows refinements: **case-insensitive** root/home checks, and blocking specific sensitive subdirs (`AppData\Roaming`, `AppData\Local\agy`, `Google`, `Microsoft`, `Programs`) instead of all of `AppData` so `%TEMP%` is not falsely blocked.
+- **M8 / N5 Last-known-good (LKG) + `503` on persistent corruption**: Saves `peers.json.lkg` (`0o600`) on valid loads, deduplicates corrupt backups by SHA-256 (`peers.json.corrupt-<8hex>`), rejects writes while degraded, and returns `503` (`-32050`) when no LKG is available or `AGY_A2A_CORRUPT_POLICY=503`. Added `*.lkg` to `.gitignore`.
+- **H2 Explicit confirmation for `auto` mode**: Added `autoReply.autoModeAcknowledged`; unconfirmed `mode: "auto"` runs as `plan` with `AUTO_MODE_DOWNGRADED`. Saving `auto` in `/setup` prompts for confirmation (`confirmAutoMode: true`), and default selection is `plan`.
+- **Tests**: Expanded suite to **73 tests** under `--unhandled-rejections=strict`, verified passing on Windows in both `zh-TW` and `en`.
+
+---
+
 ## [v1.9.1] - 2026-12-12
 
 ### Re-Review Regression & Residual Fixes (N13–N19)

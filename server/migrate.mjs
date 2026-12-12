@@ -148,6 +148,8 @@ export function normalizeConfigV2(input) {
       model: str(ar.model),
       effort: typeof ar.effort === "string" ? ar.effort : "low",
       mode: str(ar.mode) || "plan",
+      // H2：auto 模式需使用者明確確認；舊設定檔沒有此欄位 → false → 執行期降為 plan
+      autoModeAcknowledged: ar.autoModeAcknowledged === true,
       sandbox: ar.sandbox !== false,
       timeoutSec: posInt(ar.timeoutSec, 120),
       continueContext: ar.continueContext !== false,

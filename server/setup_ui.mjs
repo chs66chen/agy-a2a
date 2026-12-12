@@ -1,5 +1,5 @@
 /**
- * AGY A2A 本機 Web 管理控制台（HTML 產生器 v1.9.1）
+ * AGY A2A 本機 Web 管理控制台（HTML 產生器 v1.10.0）
  *
  * 僅供本機直連 loopback（127.0.0.1 / ::1，禁止反向代理存取），並驗證 Host / Origin / CSRF Token 與 CSP nonce：
  * 1. 本機 A2A Port 與所有可用網路位址（VPN / 區網）
@@ -639,7 +639,7 @@ export function renderSetupHtml(csrfToken = "", cspNonce = "", initialLang = "")
     </table>
   </section>
 
-  <footer>AGY A2A v1.9.1 — <span data-i18n="footerLanOnly">僅限 VPN 或受信任內網環境使用</span></footer>
+  <footer>AGY A2A v1.10.0 — <span data-i18n="footerLanOnly">僅限 VPN 或受信任內網環境使用</span></footer>
 </div>
 
 <div id="toast" class="toast"></div>
@@ -743,6 +743,7 @@ const I18N = {
     effortLow: "low（快速，推薦）",
     effortDefault: "CLI 預設",
     arModeLabel: "執行模式（mode）",
+    confirmAutoMode: "auto 模式下，對端 A2A 來訊可能觸發自動執行動作（讀寫檔案、執行指令）。確定要啟用 auto 模式嗎？",
     modeAuto: "auto（自動安全模式，推薦）",
     arTimeoutSecLabel: "ACP 單輪逾時（秒）",
     arMaxConcurrencyLabel: "ACP 最大並行數",
@@ -897,6 +898,7 @@ const I18N = {
     effortLow: "low (fast, recommended)",
     effortDefault: "CLI default",
     arModeLabel: "Execution Mode (mode)",
+    confirmAutoMode: "In 'auto' mode, incoming A2A messages may trigger autonomous actions (file edits, commands). Enable auto mode?",
     modeAuto: "auto (safe default, recommended)",
     arTimeoutSecLabel: "ACP Turn Timeout (sec)",
     arMaxConcurrencyLabel: "ACP Max Concurrency",
@@ -980,6 +982,7 @@ let userOverrodeLang = Boolean(INITIAL_LANG || readStoredLang());
 let currentData = null;
 let lastInboxTasks = [];
 let editingPeerName = "";
+let lastAutoModeAcknowledged = false;
 
 function t(key, ...args) {
   const dict = I18N[currentLang] || I18N["zh-TW"];
@@ -1315,7 +1318,8 @@ function renderData(data) {
   setVal("arWorkspace", ar.workspace || "");
   setVal("arModel", ar.model || "");
   document.getElementById("arEffort").value = ar.effort ?? "low";
-  document.getElementById("arMode").value = ar.mode || "auto";
+  document.getElementById("arMode").value = ar.mode || "plan";
+  lastAutoModeAcknowledged = ar.autoModeAcknowledged === true;
   setVal("arTimeoutSec", ar.timeoutSec || 120);
   setVal("arMaxConcurrency", ar.maxConcurrency || 2);
 
@@ -1401,6 +1405,10 @@ async function saveSettings() {
       maxConcurrency: Number(val("arMaxConcurrency")),
     },
   };
+  if (payload.autoReply.mode === "auto" && !lastAutoModeAcknowledged) {
+    if (!window.confirm(t("confirmAutoMode"))) return;
+    payload.autoReply.confirmAutoMode = true;
+  }
   try {
     const updated = await postJson("/api/setup", payload);
     if (selectedLocale === "en" || selectedLocale === "zh-TW") {
